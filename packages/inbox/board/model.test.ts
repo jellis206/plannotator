@@ -13,8 +13,8 @@
  * card somewhere other than where it was.
  */
 import { expect, test } from 'bun:test';
-import type { InboxAuthor, InboxCardWire } from '@plannotator/core/inbox-types';
-import { boardCounts, boardLanes, boardViewOf, boardProjects, cardAge, cardsInProject, newCardProject, cardFoot, cardLine, cardMenuItems, cardMenuToast, cardMessageBody, cardUndoStillApplies, cardShowsUnread, columnChoices, historyWords, messageKey, refState, sentTo, shortRef, unseenDrops, waitingThread, youLinkLabel, youThread, type CardMenuItem } from './model';
+import type { InboxAuthor, InboxCardWire, InboxInitiative } from '@plannotator/core/inbox-types';
+import { boardCounts, boardFilterHash, boardLookOf, boardProjectNames, boardInitiativeOf, cardsInInitiative, initiativeCounts, liveInitiatives, newCardInitiative, boardLanes, boardViewOf, boardProjects, cardAge, cardsInProject, newCardProject, cardFoot, cardLine, cardMenuItems, cardMenuToast, cardMessageBody, cardUndoStillApplies, cardShowsUnread, columnChoices, historyWords, messageKey, refState, sentTo, shortRef, unseenDrops, waitingThread, youLinkLabel, youThread, type CardMenuItem } from './model';
 
 const CLAUDE: InboxAuthor = { kind: 'agent', host: 'claude-code', session: 's1', name: 'Claude Code' };
 const PERSON: InboxAuthor = { kind: 'person' };
@@ -118,6 +118,38 @@ test('unread: an agent wrote in a line after the look the visit began with, and 
   expect(cardShowsUnread(early, null, new Set())).toBe(true);
 });
 
+test("unread on the merged Board: a linked machine's card by that machine's look (its seqs are its own), this Inbox's by its own", () => {
+  const looks = { ibx_far: 100, ibx_never: null };
+  const far = card('far', { heard_seq: 50, machine: 'ibx_far' });
+  const own = card('own', { heard_seq: 50 });
+  expect(cardShowsUnread(far, boardLookOf(far, 10, looks), new Set())).toBe(false);
+  expect(cardShowsUnread(own, boardLookOf(own, 10, looks), new Set())).toBe(true);
+  // That machine never looked: its agents' cards are unread, whatever this Inbox's look.
+  const fresh = card('fresh', { heard_seq: 1, machine: 'ibx_never' });
+  expect(cardShowsUnread(fresh, boardLookOf(fresh, 10, looks), new Set())).toBe(true);
+});
+
+test("the Board's project names: a linked machine's carry its name; one name on two machines is told apart by machine, not by folder; Computer names on projects off, a name only one project has reads bare", () => {
+  const projects = [
+    { id: 'prj_a', name: 'web', root: '/work/web' },
+    { id: 'prj_b', name: 'web', root: '/srv/web', machine: 'ibx_mini' },
+    { id: 'prj_c', name: 'api', root: '/srv/api', machine: 'ibx_mini' },
+  ];
+  const names = boardProjectNames(projects, new Map([['ibx_mini', 'Mac-mini']]));
+  expect([...names]).toEqual([
+    ['prj_a', 'web'],
+    ['prj_b', 'web · Mac-mini'],
+    ['prj_c', 'api · Mac-mini'],
+  ]);
+  expect([...boardProjectNames(projects, new Map([['ibx_mini', 'Mac-mini']]), true)]).toEqual([
+    ['prj_a', 'web'],
+    ['prj_b', 'web · Mac-mini'],
+    ['prj_c', 'api'],
+  ]);
+  // None linked: the names as before.
+  expect(boardProjectNames(projects.slice(0, 1), new Map())).toEqual(new Map([['prj_a', 'web']]));
+});
+
 test('a card message names the card; a message key replays the same words and not changed ones', () => {
   expect(cardMessageBody('Roadmap', 'One page.', 'crd_1')).toBe('One page.\n\n(This is “Roadmap” on my Board, card crd_1. It is yours now: move it there as the work goes.)');
   expect(cardMessageBody('Roadmap', null, null)).toContain('(This is “Roadmap” on my Board. It is yours now');
@@ -130,6 +162,9 @@ test('history reads like the mock: short refs, and a Start in the card’s own t
   expect(shortRef('acme/widgets#2018')).toBe('#2018');
   expect(shortRef('g/p!7')).toBe('!7');
   expect(historyWords({ at: 'x', by: CLAUDE, kind: 'linked_ref', ref: 'acme/widgets#2018', ref_kind: 'pr' })).toMatchObject({ before: 'Linked ', bold: '#2018', after: '' });
+  expect(historyWords({ at: 'x', by: PERSON, kind: 'unlinked_ref', ref: 'acme/widgets#2018', ref_kind: 'pr' })).toMatchObject({ before: 'Removed ', bold: '#2018', after: '' });
+  // A kind from a newer Inbox (a linked machine's card) reads as a plain line instead of breaking the history.
+  expect(historyWords({ at: 'x', by: CLAUDE, kind: 'archived_later' } as unknown as Parameters<typeof historyWords>[0])).toEqual({ before: 'Changed by Claude Code', bold: null, after: '', quote: null });
   expect(historyWords({ at: 'x', by: PERSON, kind: 'sent', to: CLAUDE, thread_id: 'msg_1', existing_thread: true }).after).toBe(' in the card’s thread');
   expect(historyWords({ at: 'x', by: PERSON, kind: 'sent', to: CLAUDE, thread_id: 'msg_1', existing_thread: false }).after).toBe(' in a new thread');
   // The Inbox's own move to Done says so, naming the PRs that merged.
@@ -285,4 +320,68 @@ test('an older Board link still opens: #board=icebox is the Cancelled list, #boa
   expect(boardViewOf('done')).toBe('done');
   expect(boardViewOf('shipped')).toBe('done');
   expect(boardViewOf(null)).toBe('lanes');
+});
+
+// The Board's initiatives (approval "board-initiatives").
+const SHAPE = 'ini_01JX0000000000000000000001';
+const MEMORY = 'ini_01JX0000000000000000000002';
+const GONE = 'ini_01JX0000000000000000000003';
+function initiative(id: string, name: string, deleted = false): InboxInitiative {
+  return { id, name, created_at: '2026-11-04T10:00:00.000Z', created_by: PERSON, updated_at: '2026-11-04T10:00:00.000Z', deleted_at: deleted ? '2026-11-04T11:00:00.000Z' : null };
+}
+
+test('the filter counts each live initiative and No initiative; a card in a deleted one counts as in none', () => {
+  const live = liveInitiatives([initiative(SHAPE, 'Shape'), initiative(MEMORY, 'Memory'), initiative(GONE, 'Gone', true)]);
+  expect(live.map((i) => i.name)).toEqual(['Shape', 'Memory']);
+  const cards = [card('a', { initiative: SHAPE }), card('b', { initiative: SHAPE }), card('c', { initiative: null }), card('d'), card('e', { initiative: GONE })];
+  expect(Object.fromEntries(initiativeCounts(cards, live))).toEqual({ none: 3, [SHAPE]: 2, [MEMORY]: 0 });
+  // The counts follow what they are given: the Board passes the picked project's lane cards.
+  const other = [...cards, card('x', { project_id: 'prj_2', initiative: MEMORY })];
+  expect(Object.fromEntries(initiativeCounts(cardsInProject(other, 'prj_2'), live))).toEqual({ none: 0, [SHAPE]: 0, [MEMORY]: 1 });
+});
+
+test('the initiative filter narrows what the project filter left: one initiative, none, or every card', () => {
+  const cards = [card('a', { initiative: SHAPE }), card('b', { initiative: SHAPE, project_id: 'prj_2' }), card('c'), card('d', { initiative: MEMORY })];
+  expect(cardsInInitiative(cards, SHAPE).map((c) => c.id)).toEqual(['a', 'b']);
+  expect(cardsInInitiative(cardsInProject(cards, 'prj_1'), SHAPE).map((c) => c.id)).toEqual(['a']);
+  expect(cardsInInitiative(cards, 'none').map((c) => c.id)).toEqual(['c']);
+  expect(cardsInInitiative(cards, null)).toBe(cards);
+  // A card whose initiative was deleted is in none, as it counts there (the window may hold it a moment before the server's null).
+  const gone = [...cards, card('e', { initiative: GONE })];
+  const live = liveInitiatives([initiative(SHAPE, 'Shape'), initiative(MEMORY, 'Memory'), initiative(GONE, 'Gone', true)]);
+  expect(cardsInInitiative(gone, 'none', live).map((c) => c.id)).toEqual(['c', 'e']);
+  expect(Object.fromEntries(initiativeCounts(gone, live)).none).toBe(cardsInInitiative(gone, 'none', live).length);
+});
+
+test('the address: #board&project=…&initiative=…, `none` kept, a stale or bad id no filter once the initiatives have loaded', () => {
+  expect(boardFilterHash({ project: 'prj_1', initiative: SHAPE })).toBe(`&project=prj_1&initiative=${SHAPE}`);
+  expect(boardFilterHash({ project: null, initiative: 'none' })).toBe('&initiative=none');
+  expect(boardFilterHash({})).toBe('');
+  const live = [initiative(SHAPE, 'Shape')];
+  // Round trip through the hash the window writes and reads.
+  const params = new URLSearchParams(`board${boardFilterHash({ project: 'prj_1', initiative: SHAPE })}`);
+  expect(boardInitiativeOf(params.get('initiative'), live)).toBe(SHAPE);
+  expect(params.get('project')).toBe('prj_1');
+  expect(boardInitiativeOf('none', live)).toBe('none');
+  expect(boardInitiativeOf('none', null)).toBe('none');
+  // Before the cards load, an id filters as it stands (a filtered link never flashes every card).
+  expect(boardInitiativeOf(MEMORY, null)).toBe(MEMORY);
+  // Loaded: one the Inbox does not hold (deleted, a stale link) is no filter.
+  expect(boardInitiativeOf(MEMORY, live)).toBeNull();
+  expect(boardInitiativeOf('shape', live)).toBeNull();
+  expect(boardInitiativeOf(null, live)).toBeNull();
+});
+
+test('New card starts in the filtered initiative, never in "No initiative"', () => {
+  expect(newCardInitiative(SHAPE)).toBe(SHAPE);
+  expect(newCardInitiative('none')).toBeNull();
+  expect(newCardInitiative(null)).toBeNull();
+});
+
+test('the history names the initiative a card was put in, and says when it was cleared', () => {
+  const names = (id: string) => (id === SHAPE ? 'Shape' : null);
+  const set = historyWords({ at: '2026-11-04T10:00:00.000Z', by: PERSON, kind: 'initiative', initiative: SHAPE }, names);
+  expect(`${set.before}${set.bold}${set.after}`).toBe('Tag: Shape by you');
+  const cleared = historyWords({ at: '2026-11-04T10:00:00.000Z', by: PERSON, kind: 'initiative', initiative: null }, names);
+  expect(`${cleared.before}${cleared.bold ?? ''}${cleared.after}`).toBe('Tag cleared by you');
 });

@@ -10,7 +10,7 @@
  * attachment on the message that carries the words); a reply of a pasted
  * image alone is sent as a words-only reply; a paste of text alone makes no
  * tile and is left to the browser, as is text copied from a spreadsheet with
- * the picture Chromium adds beside it; Cancel keeps the reply box's files as its draft;
+ * the picture Chromium adds beside it; closing the reply box keeps its files as its draft;
  * a file pasted while a Send is in flight stays for the next one; a retry
  * whose contents changed is a new reply, never the earlier one replayed; and
  * each attach by paste is said in a polite live region. On a phone (iOS
@@ -30,16 +30,16 @@ import { createRoot, type Root } from 'react-dom/client';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import type { InboxMessage } from '@plannotator/core/inbox-types';
 
 import { NO_BROWSER } from '../../tests/helpers/no-browser';
 import { PHONE_QUERY } from './phone';
+import { SERVER_SCRIPT } from '../../tests/helpers/inbox-dom-server-script';
 
 const hasDom = typeof document !== 'undefined';
 const { InboxApp } = (hasDom ? await import('./App') : {}) as typeof import('./App');
 
-const SERVER_SCRIPT = resolve(import.meta.dir, '../../tests/helpers/inbox-dom-server.ts');
 const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452000000020000000308060000009d74c6e10000000d49444154789c636060000000040001f61738550000000049454e44ae426082', 'hex');
 const PASTED = /^pasted-image-\d{4}-\d\d-\d\d-\d{4}(-\d+)?\.png$/;
 
@@ -57,6 +57,9 @@ let savedXhr: unknown;
 let posted: { path: string; body: Record<string, unknown> }[] = [];
 /** While set, a reply POST waits for it before it reaches the server (a Send in flight). */
 let replyGate: Promise<void> | null = null;
+/** While set, a read of the thread or of its files waits for it (a Send that went, still reading the thread again); `heldReads` counts them. */
+let readGate: Promise<void> | null = null;
+let heldReads = 0;
 /** Set: the next reply POST reaches the server, and the window is told it failed (it went through). */
 let replyFailsAfter = false;
 /** The Inbox is down: a reply and a thread read fail before reaching it. */
@@ -124,7 +127,7 @@ beforeAll(async () => {
   mkdirSync(join(dir, 'bin'));
   writeFileSync(join(dir, 'bin', 'tailscale'), '#!/bin/sh\nexit 1\n');
   chmodSync(join(dir, 'bin', 'tailscale'), 0o755);
-  child = Bun.spawn(['bun', SERVER_SCRIPT, join(dir, 'data'), join(dir, 'projects'), '10'], {
+  child = Bun.spawn(['bun', SERVER_SCRIPT, join(dir, 'data'), join(dir, 'projects'), '12'], {
     env: { ...process.env, DOM_TESTS: '0', PLANNOTATOR_DATA_DIR: join(dir, 'data'), HOME: dir, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, PLANNOTATOR_INBOX_CONNECT: '0', PLANNOTATOR_BROWSER: NO_BROWSER },
     stdout: 'pipe',
     stderr: 'inherit',
@@ -163,6 +166,10 @@ beforeEach(() => {
     const isReply = method === 'POST' && path.endsWith('/reply');
     if (inboxDown && (isReply || /\/api\/inbox\/threads\/[^/?]+$/.test(path))) throw new TypeError('Failed to fetch');
     if (isReply && replyGate) await replyGate;
+    if (method === 'GET' && readGate && /\/api\/inbox\/threads\/[^/?]+(?:\/attachments)?(?:\?|$)/.test(path)) {
+      heldReads += 1;
+      await readGate;
+    }
     const answer = await loopback(path, method, body);
     if (isReply && replyFailsAfter) {
       replyFailsAfter = false;
@@ -185,6 +192,8 @@ afterEach(() => {
   if (!hasDom) return;
   inboxDown = false;
   replyFailsAfter = false;
+  readGate = null;
+  heldReads = 0;
   act(() => root?.unmount());
   host?.remove();
   root = null;
@@ -380,15 +389,15 @@ test.skipIf(!hasDom)('the reply box: two pasted images make two tiles (the secon
   expect(replyTiles()).toEqual(names);
 }, 30_000);
 
-test.skipIf(!hasDom)('the reply box: pasted images alone are sent as a words-only reply (questions stay open); Cancel keeps a pasted file in the draft', async () => {
+test.skipIf(!hasDom)('the reply box: pasted images alone are sent as a words-only reply (questions stay open); closing the box keeps a pasted file in the draft', async () => {
   const el = await renderApp(`#thread=${world.waiting}`);
   await until(() => el.querySelectorAll('fieldset[data-question-key]').length === 1, 'the question');
   act(() => button(el, 'Reply').click());
   await until(() => replyBox(el) !== null, 'the reply box');
   expect(paste(replyBox(el)!.querySelector('textarea')!, { files: [image()] })).toBe(true);
   await until(() => tiles(replyBox(el)!)[0]?.getAttribute('data-compose-file') === 'done', 'the first upload');
-  // Cancel: the file stays, as the reply's draft (the box's files are part of it).
-  act(() => button(el, 'Cancel').click());
+  // Closed (the box's chevron): the file stays, as the reply's draft (the box's files are part of it).
+  act(() => (el.querySelector('[data-reply-close]') as HTMLButtonElement).click());
   await until(async () => (await draftUploads()).length === 1, 'the file in the draft');
   const kept = (await draftUploads())[0]!;
   // The thread's foot now offers Edit draft, which brings its tile back.
@@ -449,7 +458,9 @@ test.skipIf(!hasDom)('a file pasted while a Send is in flight stays in the box f
     const model = JSON.parse((await loopback(`/api/inbox/threads/${world.waiting}`)).text) as { thread: { messages: InboxMessage[] } };
     expect(model.thread.messages.at(-1)!.attachments!.map((a) => a.name)).toEqual([first]);
 
-    // The next Send carries it.
+    // The next Send carries it. Send stays off until the first Send has read the thread and the files again (its tile
+    // goes before that), as the person sees it: a click before then does nothing, so wait for Send to come back.
+    await until(() => !button(el, 'Send').disabled, 'Send back after the first Send');
     act(() => button(el, 'Send').click());
     await until(() => el.querySelector('.ib-rbox') === null, 'the second Send');
     const again = JSON.parse((await loopback(`/api/inbox/threads/${world.waiting}`)).text) as { thread: { messages: InboxMessage[] } };
@@ -458,6 +469,102 @@ test.skipIf(!hasDom)('a file pasted while a Send is in flight stays in the box f
     open();
     replyGate = null;
   }
+}, 30_000);
+
+/**
+ * Sends the reply box's words with a pasted image; a second image is pasted while that Send is in flight. Its reply then
+ * goes and the Send is held where it reads the thread again (`open` lets it end): the box holds only the second image,
+ * and its Send is the next reply's. On this computer that read is of the thread's files (the thread came back with the
+ * reply), and a next reply waits behind the Send until it ends.
+ */
+async function sendHeldAfterItWent(el: HTMLElement): Promise<{ second: string; open: () => void }> {
+  await until(() => el.querySelectorAll('fieldset[data-question-key]').length === 1, 'the question');
+  act(() => button(el, 'Reply').click());
+  await until(() => replyBox(el) !== null, 'the reply box');
+  const text = replyBox(el)!.querySelector('textarea') as HTMLTextAreaElement;
+  expect(paste(text, { files: [image()] })).toBe(true);
+  await until(() => tiles(replyBox(el)!)[0]?.getAttribute('data-compose-file') === 'done', 'the first upload');
+  type(text, 'First shot.');
+  let open: () => void = () => {};
+  let go: () => void = () => {};
+  replyGate = new Promise<void>((r) => (go = r));
+  try {
+    act(() => button(el, 'Send').click());
+    await until(() => posted.some((p) => p.path.endsWith('/reply')), 'the first Send in flight');
+    expect(paste(text, { files: [image()] })).toBe(true);
+    await until(() => tiles(replyBox(el)!).length === 2 && tiles(replyBox(el)!)[1]!.getAttribute('data-compose-file') === 'done', 'the second upload');
+  } finally {
+    readGate = new Promise<void>((r) => (open = r));
+    go();
+    replyGate = null;
+  }
+  await until(() => heldReads > 0 && tiles(replyBox(el) ?? document.createElement('div')).length === 1 && !button(el, 'Send').disabled, 'the first Send went, reading the thread again');
+  return {
+    second: tiles(replyBox(el)!)[0]!.getAttribute('data-compose-file-name')!,
+    open: () => {
+      readGate = null;
+      open();
+    },
+  };
+}
+
+type Mine = { thread: { messages: InboxMessage[] } };
+const myReplies = async () => (JSON.parse((await loopback(`/api/inbox/threads/${world.waiting}`)).text) as Mine).thread.messages.filter((m) => m.author.kind === 'person');
+
+test.skipIf(!hasDom)('Send pressed while the Send before it still reads the thread: the file goes as its own reply, the box closes, and no draft is left', async () => {
+  const el = await renderApp(`#thread=${world.waiting}`);
+  const { second, open } = await sendHeldAfterItWent(el);
+  try {
+    act(() => button(el, 'Send').click());
+  } finally {
+    open();
+  }
+  await until(() => posted.filter((p) => p.path.endsWith('/reply')).length === 2, 'the second reply');
+  await until(() => el.querySelector('.ib-rbox') === null, 'the box closed');
+  await until(async () => (await myReplies()).length === 2, 'both replies');
+  const mine = await myReplies();
+  expect(mine[0]!.body.startsWith('First shot.')).toBe(true);
+  expect(mine.map((m) => (m.attachments ?? []).length)).toEqual([1, 1]);
+  expect(mine[1]!.attachments!.map((a) => a.name)).toEqual([second]);
+  // The Send before it has ended: the box stays closed, and nothing of either reply is a draft.
+  for (let i = 0; i < 10; i++) await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+  expect(el.querySelector('.ib-rbox')).toBeNull();
+  expect(JSON.parse((await loopback(`/api/inbox/threads/${world.waiting}/draft`)).text).draft).toBeNull();
+}, 30_000);
+
+test.skipIf(!hasDom)('words typed while the Send before them still reads the thread join the empty box, are saved as its draft, and come back after a reload', async () => {
+  const el = await renderApp(`#thread=${world.waiting}`);
+  await until(() => el.querySelectorAll('fieldset[data-question-key]').length === 1, 'the question');
+  act(() => button(el, 'Reply').click());
+  await until(() => replyBox(el) !== null, 'the reply box');
+  type(replyBox(el)!.querySelector('textarea') as HTMLTextAreaElement, 'First shot.');
+  let open: () => void = () => {};
+  let go: () => void = () => {};
+  replyGate = new Promise<void>((r) => (go = r));
+  try {
+    act(() => button(el, 'Send').click());
+    await until(() => posted.some((p) => p.path.endsWith('/reply')), 'the first Send in flight');
+  } finally {
+    readGate = new Promise<void>((r) => (open = r));
+    go();
+    replyGate = null;
+  }
+  try {
+    await until(() => heldReads > 0, 'the first Send went, reading the thread again');
+    if (!replyBox(el)) act(() => el.querySelector<HTMLElement>('[data-reply-button]')!.click());
+    await until(() => !!replyBox(el)?.querySelector('textarea'), 'the box for the next words');
+    type(replyBox(el)!.querySelector('textarea') as HTMLTextAreaElement, 'Second thought.');
+  } finally {
+    readGate = null;
+    open();
+  }
+  await until(async () => JSON.parse((await loopback(`/api/inbox/threads/${world.waiting}/draft`)).text).draft?.body === 'Second thought.', 'the newer words saved as the draft');
+  expect(posted.filter((p) => p.path.endsWith('/reply'))).toHaveLength(1);
+  expect(await myReplies()).toHaveLength(1);
+  act(() => root?.unmount());
+  host?.remove();
+  const again = await renderApp(`#thread=${world.waiting}`);
+  await until(() => (replyBox(again)?.querySelector('textarea') as HTMLTextAreaElement | null)?.value === 'Second thought.', 'the draft back in the box');
 }, 30_000);
 
 test.skipIf(!hasDom)('a Send that went through but answered an error is read back: the box closes, and the reply is in the thread once', async () => {
@@ -490,6 +597,8 @@ test.skipIf(!hasDom)('a Send the Inbox never got, then a file pasted and the sam
   // The person pastes the screenshot they meant to send, and sends the same words again.
   expect(paste(text, { files: [image()] })).toBe(true);
   await until(() => tiles(replyBox(el)!)[0]?.getAttribute('data-compose-file') === 'done', 'the upload');
+  // The error shows before the failed Send has finished looking for its reply; Send is off until then.
+  await until(() => !button(el, 'Send').disabled, 'Send back after the failed Send');
   act(() => button(el, 'Send').click());
   await until(() => el.querySelector('.ib-rbox') === null, 'the Send');
   const reply = posted.filter((p) => p.path.endsWith('/reply')).at(-1)!;
@@ -520,11 +629,11 @@ test.skipIf(!hasDom)('a phone: the reply box has an attach button; a chosen imag
     await until(() => replyBox(el) !== null, 'the reply box');
     const input = el.querySelector<HTMLInputElement>('input[type="file"][data-reply-attach]')!;
     expect(input).not.toBeNull();
-    // The picker offers the photo library and Files; the button is named, with no native title.
+    // The picker (the + menu's Attach a file) offers the photo library and Files; the + is named, with no native title.
     expect(input.accept).toBe('image/*,*/*');
-    const label = input.closest('label')!;
-    expect(label.getAttribute('aria-label')).toBe('Attach files');
-    expect(label.hasAttribute('title')).toBe(false);
+    const plus = replyBox(el)!.querySelector<HTMLElement>('[data-reply-row] [data-reply-plus]')!;
+    expect(plus.getAttribute('aria-label')).toBe('Add');
+    expect(plus.hasAttribute('title')).toBe(false);
     Object.defineProperty(input, 'files', { configurable: true, value: [image('header.png')] });
     act(() => {
       input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -557,16 +666,20 @@ test.skipIf(!hasDom)('a phone: the reply box has an attach button; a chosen imag
   }
 }, 30_000);
 
-test.skipIf(!hasDom)('a desktop reply box: the paperclip in its toolbar and a drop on the box add tiles with their own names, a text drag attaches nothing, and Send carries them', async () => {
+test.skipIf(!hasDom)('a desktop reply box: the paperclip beside its Send and a drop on the box add tiles with their own names, a text drag attaches nothing, and Send carries them', async () => {
   const el = await renderApp(`#thread=${world.waiting}`);
   await until(() => el.querySelectorAll('fieldset[data-question-key]').length === 1, 'the question');
   act(() => button(el, 'Reply').click());
   await until(() => replyBox(el) !== null, 'the reply box');
 
-  // The paperclip is the first thing in the box's toolbar, the way to browse for any file.
-  const input = replyBox(el)!.querySelector<HTMLInputElement>('.ib-rfoot > label:first-child input[type="file"][data-reply-attach]')!;
+  // The + comes right after Send in the box's own row (approval "inbox-reply-box", T6, the paperclip's place); its
+  // Attach a file is the picker, the way to browse for any file.
+  const input = replyBox(el)!.querySelector<HTMLInputElement>('[data-reply-row] input[type="file"][data-reply-attach]')!;
   expect(input).not.toBeNull();
-  expect(input.closest('label')!.getAttribute('aria-label')).toBe('Attach files');
+  const plus = replyBox(el)!.querySelector<HTMLElement>('[data-reply-row] [data-reply-plus]')!;
+  const lead = [...plus.closest('.ib-rlead')!.querySelectorAll<HTMLElement>('button')];
+  expect(lead.indexOf(plus)).toBe(lead.findIndex((b) => b.matches('[data-reply-send]')) + 1);
+  expect(plus.getAttribute('aria-label')).toBe('Add');
   expect(input.accept).toBe('');
   choose(input, [markdown('currency-notes.md')]);
   await until(() => tiles(replyBox(el)!)[0]?.getAttribute('data-compose-file') === 'done', 'the chosen file');

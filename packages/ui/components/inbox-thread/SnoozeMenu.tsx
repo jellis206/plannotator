@@ -25,6 +25,10 @@ export interface SnoozeTimesProps {
   onPick: (until: string) => void;
   /** Pick a time's Snooze has no menu item to close the menu: the host closes it. */
   onClose: () => void;
+  /** Another use of the same menu and picker (Send later): its title, its times and the picker's button. Absent: Snooze's. */
+  title?: string;
+  choices?: readonly { id: string; label: string; until: string }[];
+  goWord?: string;
 }
 
 /** A row that goes back a step: `‹ Snooze until`. */
@@ -40,22 +44,29 @@ function BackRow({ label, onBack }: { label: string; onBack: () => void }) {
 /**
  * Focus for a menu whose items a swap just changed: now, and again on the next frame. The menu keeps its highlighted
  * index across the swap and focuses whatever item lands at it once its list settles (the times' "Next week" where
- * Snooze stood); a focus after that is one the menu's list registers, so its arrows go on from there. Returns the
- * cleanup. A host's Back to its menu calls it for its Snooze item.
+ * Snooze stood); a focus after that is one the menu's list registers, so its arrows go on from there. When the old
+ * index is past the new list's end the menu moves no focus, and a focus on the item that already has it fires no
+ * event: the menu's popup takes focus first, so the list hears the item's. Returns the cleanup. A host's Back to its
+ * menu calls it for its Snooze item.
  */
 export function focusAfterSwap(find: () => HTMLElement | null | undefined): () => void {
   find()?.focus({ preventScroll: true });
-  const frame = requestAnimationFrame(() => find()?.focus({ preventScroll: true }));
+  const frame = requestAnimationFrame(() => {
+    const item = find();
+    if (!item) return;
+    if (item === item.ownerDocument.activeElement) item.closest<HTMLElement>('[role="menu"]')?.focus({ preventScroll: true });
+    item.focus({ preventScroll: true });
+  });
   return () => cancelAnimationFrame(frame);
 }
 
 /** The swapped-in list. The menu's own keys move through it; focus starts on its first choice. */
-export function SnoozeTimes({ view, onView, onBack, onPick, onClose }: SnoozeTimesProps) {
+export function SnoozeTimes({ view, onView, onBack, onPick, onClose, title = 'Snooze until', choices: given, goWord }: SnoozeTimesProps) {
   const body = useRef<HTMLDivElement>(null);
   // A menu keeps focus on an item that a swap has taken away: the view's first row takes it.
   useLayoutEffect(() => focusAfterSwap(() => body.current?.querySelector<HTMLElement>(view === 'times' ? '[data-snooze-choice]' : '[role="listbox"]')), [view]);
   const now = useMemo(() => new Date(), []);
-  const choices = useMemo(() => inboxSnoozeChoices(now), [now]);
+  const choices = useMemo(() => given ?? inboxSnoozeChoices(now), [given, now]);
   return (
     <div ref={body} data-snooze-view={view}>
       {view === 'pick' ? (
@@ -63,6 +74,7 @@ export function SnoozeTimes({ view, onView, onBack, onPick, onClose }: SnoozeTim
           <BackRow label="Pick a time" onBack={() => onView('times')} />
           <SnoozePicker
             now={now}
+            goWord={goWord}
             onPick={(until) => {
               onPick(until);
               onClose();
@@ -72,10 +84,10 @@ export function SnoozeTimes({ view, onView, onBack, onPick, onClose }: SnoozeTim
       ) : (
         <>
           {onBack ? (
-            <BackRow label="Snooze until" onBack={onBack} />
+            <BackRow label={title} onBack={onBack} />
           ) : (
             <div className="ib-pm-title" aria-hidden="true" data-snooze-title="">
-              Snooze until
+              {title}
             </div>
           )}
           {choices.map((choice) => (
@@ -94,10 +106,12 @@ export function SnoozeTimes({ view, onView, onBack, onPick, onClose }: SnoozeTim
   );
 }
 
-/** Places the highlighted option in the middle of its list, as far as the list's ends allow. */
+/** Places the highlighted option in the middle of its list, as far as the list's ends allow, on a whole row (no row cut in half). */
 function centre(list: HTMLElement | null): void {
   const option = list?.querySelector<HTMLElement>('[aria-selected="true"]');
-  if (list && option) list.scrollTop = option.offsetTop - (list.clientHeight - option.offsetHeight) / 2;
+  if (!list || !option || !option.offsetHeight) return;
+  const row = option.offsetHeight;
+  list.scrollTop = Math.round((option.offsetTop - (list.clientHeight - row) / 2) / row) * row;
 }
 
 /** How far PageUp and PageDown move: about the lists' height. */
@@ -185,7 +199,7 @@ function PickList({ label, id, options, value, onChange, onNeighbour, onDone, ce
  * `now`, and a day has no half hour the clocks skip. A day that lacks the
  * picked time moves it to the next one on.
  */
-export function SnoozePicker({ now, onPick }: { now: Date; onPick: (until: string) => void }) {
+export function SnoozePicker({ now, onPick, goWord = 'Snooze' }: { now: Date; onPick: (until: string) => void; goWord?: string }) {
   const days = useMemo(() => inboxSnoozeDays(now), [now]);
   const first = useMemo(() => inboxSnoozeFirstPick(now), [now]);
   const [day, setDay] = useState(first.day);
@@ -216,7 +230,7 @@ export function SnoozePicker({ now, onPick }: { now: Date; onPick: (until: strin
       </div>
       <div className="ib-zfoot">
         <button type="button" className="ib-zgo" onClick={go} disabled={!until} data-snooze-go="">
-          Snooze
+          {goWord}
         </button>
       </div>
     </div>

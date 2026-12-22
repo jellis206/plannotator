@@ -12,7 +12,7 @@ Open settings with the **gear icon** in the header. Available tabs depend on the
 
 ## Theme
 
-The sun/moon toggle in the header switches between **Dark**, **Light**, and **System** themes. System follows your OS preference and updates automatically. Dark is the default.
+The sun/moon toggle in the header switches between **Dark**, **Light**, and **System** themes. System uses your OS preference and updates automatically. Dark is the default.
 
 The **Theme** tab in Settings assigns a palette to each half of a pair: one theme for light mode, one for dark mode. A Light/Dark switch above the grid decides which half you are assigning, and the grid then lists only the palettes that can render it (Kanagawa Wave appears under Dark, Kanagawa Lotus under Light, and a palette that ships both variants appears under each with that mode's colors). The summary line above the grid always names both halves, and clicking either side jumps the grid to it.
 
@@ -73,6 +73,8 @@ Controls how the repository is named beside the document, in the plan diff, in c
 
 On first launch, Plannotator shows a one-time setup dialog for these display options.
 
+The Display settings and the Select / Pinpoint selection mode are also saved to `~/.plannotator/config.json` under `displayOptions`, so they carry over to another host name and survive cleared cookies. A value in config.json wins over the cookie.
+
 ### Table of Contents
 
 Toggle the sidebar navigation panel on desktop. Enabled by default. On mobile, the sidebar is always hidden regardless of this setting.
@@ -80,6 +82,10 @@ Toggle the sidebar navigation panel on desktop. Enabled by default. On mobile, t
 ### Sticky Actions
 
 Keep the action buttons (Approve, Send Feedback, Export) pinned to the top of the page while scrolling. Enabled by default. Useful for long plans where you'd otherwise have to scroll back up to submit.
+
+### Copy shimmer
+
+When you copy selected text, a band of light crosses its highlight once. On by default. Code review has this switch under General, and the Plannotator Inbox under Settings → Appearance; one choice covers all of them. It is kept in your browser, not in `config.json`. Shared links do not play it.
 
 ### Tater Mode
 

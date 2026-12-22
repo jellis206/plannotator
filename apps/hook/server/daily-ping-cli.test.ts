@@ -17,7 +17,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-test("plannotator annotate sends the annotate ping once its session starts", async () => {
+test("plannotator annotate sends the annotate ping once its session starts, with no favicon even when an older release saved one", async () => {
   const stubs = stubHookDistHtml();
   cleanups.push(() => removeStubbedHtml(stubs));
   const root = mkdtempSync(join(tmpdir(), "plannotator-cli-ping-"));
@@ -28,6 +28,8 @@ test("plannotator annotate sends the annotate ping once its session starts", asy
   mkdirSync(home, { recursive: true });
   writeFileSync(join(dataDir, "ping.json"), JSON.stringify({ firstWeek: "2026-01-05" }));
   writeFileSync(join(root, "doc.md"), "# Doc\n");
+  // An older release's favicon pick, still in config.json: it never rides the ping.
+  writeFileSync(join(dataDir, "config.json"), JSON.stringify({ favicon: "glass" }));
 
   const bodies: string[] = [];
   const receiver = Bun.serve({

@@ -23,13 +23,13 @@
  * PNGs land in .local/proof/project-combine/ (1440×900 @2x, a phone 390×844 @3x).
  */
 
-import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type Browser, type BrowserContext, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { SimAgent, scratchProject } from '../../scripts/inbox-sim';
 import { NO_BROWSER } from '../helpers/no-browser';
-import { inboxScratch, rememberInboxOf, removeInboxScratch, stopScratchInbox } from './inbox-scratch';
+import { E2E_LAUNCH_OFF, inboxScratch, rememberInboxOf, removeInboxScratch, stopScratchInbox } from './inbox-scratch';
 
 const repo = resolve(__dirname, '../..');
 const binary = resolve(process.env.PLANNOTATOR_E2E_BINARY ?? join(repo, '.local/plannotator'));
@@ -122,7 +122,7 @@ test.beforeAll(async ({ browser }: { browser: Browser }) => {
   mkdirSync(proofDir, { recursive: true });
   const root = inboxScratch('plannotator-inbox-combine-e2e-');
   const dataDir = join(root, 'data');
-  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0' };
+  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_RELAY_URL: 'http://127.0.0.1:9', PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0' };
   const code = join(root, 'code');
   const docs = scratchProject(code, 'docs');
   const site = scratchProject(code, 'docs-site');
@@ -137,7 +137,7 @@ test.beforeAll(async ({ browser }: { browser: Browser }) => {
   writeFileSync(join(site, 'landing.md'), '# Landing\n\nThe new landing page copy.\n');
   // The Board is something the person turns on: on here, for the cards a combine must give back.
   mkdirSync(dataDir, { recursive: true });
-  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ inboxBoard: true }));
+  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ ...E2E_LAUNCH_OFF, inboxBoard: true }));
   const started = spawnSync(binary, ['inbox', '--background'], { env, encoding: 'utf8', timeout: 60_000 });
   expect(started.status, started.stderr).toBe(0);
   rememberInboxOf(dataDir);
@@ -609,8 +609,8 @@ test('the agent command: a combine shows in an open window, and an undo from ano
   const combined = projects(['combine', ids.site, '--into', ids.docs], 'ses-combiner-0001', folders.site);
   expect(combined.stderr).toBe('');
   expect(combined.status).toBe(0);
-  expect(combined.stdout).toContain('Combined Marketing site into docs. To undo: ');
-  expect(combined.stdout).toContain(` inbox projects undo ${ids.site}`);
+  expect(combined.stdout).toContain('Combined Marketing site into docs.\nTo undo: ');
+  expect(combined.stdout).toContain(` inbox projects separate ${ids.site}`);
   // The window that was open follows, with nothing to reload.
   await expect(row(page, 'Marketing site')).toHaveCount(0);
   await expect.poll(() => rowProject(page, threads.site)).toBe('docs');
@@ -623,7 +623,7 @@ test('the agent command: a combine shows in an open window, and an undo from ano
   const undone = projects(['undo', ids.site], 'ses-undoer-0002', dirname(dataDir));
   expect(undone.stderr).toBe('');
   expect(undone.status).toBe(0);
-  expect(undone.stdout).toBe('Marketing site is its own project again.\n');
+  expect(undone.stdout).toMatch(/^Marketing site is its own project again\.\nTo undo: /);
   rememberInboxOf(dataDir);
   world.url = (JSON.parse(spawnSync(binary, ['inbox', 'status', '--json'], { env: world.env, encoding: 'utf8' }).stdout) as { url: string }).url.replace(/\/$/, '');
   await world.agent.close().catch(() => {});

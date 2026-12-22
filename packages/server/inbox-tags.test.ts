@@ -535,14 +535,15 @@ describe("the Pi and OpenCode wake (agent-link) for a reply that tags", () => {
       const sent = ((await response.json()) as { reply: { id: string; body: string } }).reply;
       for (let i = 0; i < 200 && toOc.length === 0; i++) await Bun.sleep(50);
       expect(toOc).toHaveLength(1);
-      expect(toOc[0]!.text).toBe(inboxWakeText({ id: sent.id, thread_id: asked.thread_id, subject: "Should the queue own retries?", body: sent.body, tagged: { owner: "Pi" } }));
+      const withoutDetails = (text: string) => text.replace(/^\[Thread (msg_[0-9A-Za-z]+):.*\]$/m, "[Thread $1]");
+      expect(withoutDetails(toOc[0]!.text)).toBe(inboxWakeText({ id: sent.id, thread_id: asked.thread_id, subject: "Should the queue own retries?", body: sent.body, tagged: { owner: "Pi" } }));
       // OpenCode reads the thread before Pi's turn ends: Pi is still woken.
       await client.callTool({ name: "read_thread", arguments: { thread_id: asked.thread_id, agent_session: "ses-oc" } });
       expect(toPi).toHaveLength(0);
       piBusy = false;
       for (let i = 0; i < 200 && toPi.length === 0; i++) await Bun.sleep(50);
       expect(toPi).toHaveLength(1);
-      expect(toPi[0]!.text).toBe(inboxWakeText({ id: sent.id, thread_id: asked.thread_id, subject: null, body: sent.body, also_tagged: ["OpenCode"] }));
+      expect(withoutDetails(toPi[0]!.text)).toBe(inboxWakeText({ id: sent.id, thread_id: asked.thread_id, subject: null, body: sent.body, also_tagged: ["OpenCode"] }));
       let message: InboxThread["messages"][number] | undefined;
       for (let i = 0; i < 100; i++) {
         message = (await thread(server, asked.thread_id)).messages.find((m) => m.id === sent.id);
@@ -551,8 +552,8 @@ describe("the Pi and OpenCode wake (agent-link) for a reply that tags", () => {
       }
       expect(message?.delivery).toMatchObject({ host: "pi", session: "ses-pi" });
       expect(message?.tags?.[0]?.delivery).toMatchObject({ host: "opencode", session: "ses-oc" });
-      // Two claims in the one folder: the owner's by the reply id, the tagged session's by the id and its session.
-      expect(readdirSync(join(dataDir, "inbox", "claims")).sort()).toEqual([sent.id, `${sent.id}.ses-oc`].sort());
+      // Two claims in the one folder, each by the reply id and its session.
+      expect(readdirSync(join(dataDir, "inbox", "claims")).sort()).toEqual([`${sent.id}.ses-oc`, `${sent.id}.ses-pi`].sort());
       await Bun.sleep(300);
       expect(toPi).toHaveLength(1);
       expect(toOc).toHaveLength(1);
@@ -560,5 +561,22 @@ describe("the Pi and OpenCode wake (agent-link) for a reply that tags", () => {
       piWake.dispose();
       ocWake.dispose();
     }
+  });
+
+  test("permission prompts (perm: sessions) never appear in taggable MCP agents", async () => {
+    const { server, client, project } = await setup();
+    const asked = await agentSends(client, project, "ses-owner", "Starting work.", CLAUDE);
+    const proj = server.store.projectByRoot(project)!;
+    server.store.sendMessage({
+      project_id: proj.id,
+      reply_to: asked.message_id,
+      permission: true,
+      author: { kind: "agent", host: "claude-code", session: "perm:ses-owner", name: "Claude Code" },
+      body: ":::question\nClaude Code wants to run a command\n\n- [ ] Allow once\n- [ ] Deny\n:::",
+    });
+    const taggable = (await (await fetch(`${base(server)}/api/inbox/threads/${asked.thread_id}/taggable`)).json()) as {
+      sessions: { session: string }[];
+    };
+    expect(taggable.sessions.map((s) => s.session)).not.toContain("perm:ses-owner");
   });
 });

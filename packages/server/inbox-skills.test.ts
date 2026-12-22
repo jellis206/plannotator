@@ -7,17 +7,21 @@
  *
  * Every skill folder is a temp HOME made here; HOME, CLAUDE_CONFIG_DIR,
  * CODEX_HOME and XDG_CONFIG_HOME point into it for each test and are put back
- * after, so the person's real skills are never read.
+ * after, so the person's real skills are never read. The sandbox test's other
+ * home is a folder it made in this checkout.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startInboxServer, type InboxServer } from "./inbox";
+import { createInboxSkillsCache, inboxSkillCatalog, inboxSkillsRouteAsync } from "./inbox-skills";
+import { listReferenceSkills, listReferenceSkillsAsync, listRepoReferenceSkills, listRepoReferenceSkillsAsync } from "./review-skill-loader";
+import { checkoutIsScratch, makeOutsideScratch } from "../../tests/helpers/outside-scratch";
 
 type Json = Record<string, any>;
 
-const ENV_KEYS = ["HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME"] as const;
+const ENV_KEYS = ["HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "PLANNOTATOR_TEST_SANDBOX"] as const;
 const roots: string[] = [];
 const servers: InboxServer[] = [];
 let savedEnv: Record<string, string | undefined> | null = null;
@@ -61,7 +65,7 @@ async function setup() {
     const response = await fetch(`${base}${path}`, { headers });
     return { status: response.status, headers: response.headers, body: (await response.json()) as Json };
   };
-  return { root, home, base, get };
+  return { root, home, base, get, server };
 }
 
 describe("GET /api/inbox/skills", () => {
@@ -70,11 +74,27 @@ describe("GET /api/inbox/skills", () => {
     const answer = await w.get("/api/inbox/skills");
     expect(answer.status).toBe(200);
     expect(answer.headers.get("cache-control")).toBe("no-store");
-    expect(answer.body.skills).toEqual([
+    expect(answer.body.skills.filter((s: Json) => s.root !== "plannotator")).toEqual([
       { name: "humanizer", root: "universal", description: "Remove AI tells.", humanOnly: false, dir: join(w.home, ".agents", "skills", "humanizer") },
       { name: "readback", root: "claude", description: "State the request back.", humanOnly: true, dir: join(w.home, ".claude", "skills", "readback") },
       { name: "write-better", root: "claude", description: "Improve prose.", humanOnly: false, dir: join(w.home, ".claude", "skills", "write-better") },
     ]);
+  });
+
+  test("?thread=: the skills in that thread's project folder, where its agent runs (#3112)", async () => {
+    const w = await setup();
+    const project = join(w.root, "project");
+    skill(join(project, ".agents", "skills"), "deploy-notes", "description: How this repo ships.\n", "# Deploy\n");
+    const id = w.server.store.ensureProject({ name: "project", root: project }).id;
+    const sent = w.server.store.sendMessage({ project_id: id, author: { kind: "agent", host: "claude-code", session: "ses_1", name: "Claude Code" }, body: "Ready?" });
+    const answer = await w.get(`/api/inbox/skills?thread=${sent.message.thread_id}`);
+    expect(answer.body.project_skills.map((s: Json) => [s.name, s.root, s.dir])).toEqual([
+      ["deploy-notes", "universal", join(project, ".agents", "skills", "deploy-notes")],
+      ["project-only", "claude", join(project, ".claude", "skills", "project-only")],
+    ]);
+    expect(answer.body.skills.map((s: Json) => s.name)).not.toContain("deploy-notes");
+    expect((await w.get("/api/inbox/skills")).body.project_skills).toBeUndefined();
+    expect((await w.get("/api/inbox/skills?thread=msg_unknown")).body.project_skills).toEqual([]);
   });
 
   test("a human-only skill's SKILL.md by name; a name is never a path", async () => {
@@ -108,10 +128,135 @@ describe("GET /api/inbox/skills", () => {
     }
   });
 
+  test.skipIf(checkoutIsScratch)("a sandboxed Inbox lists and serves nothing from a home that is not scratch; an Inbox outside the sandbox does", async () => {
+    const w = await setup();
+    const outside = makeOutsideScratch();
+    roots.push(outside);
+    skill(join(outside, ".claude", "skills"), "outside-skill", "description: Not a scratch folder.\n", "# Outside\n");
+    process.env.HOME = outside;
+    process.env.CLAUDE_CONFIG_DIR = join(outside, ".claude");
+
+    process.env.PLANNOTATOR_TEST_SANDBOX = "1";
+    const sandboxed = await w.get("/api/inbox/skills");
+    expect(sandboxed.body.skills.map((s: Json) => s.name)).not.toContain("outside-skill");
+    expect((await w.get("/api/inbox/skills/content?name=outside-skill")).status).toBe(404);
+
+    delete process.env.PLANNOTATOR_TEST_SANDBOX;
+    const real = await w.get("/api/inbox/skills");
+    expect(real.body.skills.map((s: Json) => s.name)).toContain("outside-skill");
+    expect((await w.get("/api/inbox/skills/content?name=outside-skill")).status).toBe(200);
+  });
+
+  test.skipIf(checkoutIsScratch)("inboxSkillCatalog, called directly: the sandbox covers every switch", async () => {
+    await setup(); // For its scratch env, put back after the test.
+    const outside = makeOutsideScratch();
+    roots.push(outside);
+    skill(join(outside, ".claude", "skills"), "outside-skill", "description: Not a scratch folder.\n", "# Outside\n");
+    process.env.HOME = outside;
+    process.env.CLAUDE_CONFIG_DIR = join(outside, ".claude");
+    const names = async (codeReview: boolean, discovered: typeof listReferenceSkills, routines: boolean) =>
+      ((await inboxSkillCatalog(codeReview, discovered, routines).json()) as { skills: Json[] }).skills.map((s) => s.name);
+
+    process.env.PLANNOTATOR_TEST_SANDBOX = "1";
+    expect(await names(true, listReferenceSkills, false)).not.toContain("outside-skill");
+    expect(await names(false, listReferenceSkills, true)).not.toContain("outside-skill");
+
+    delete process.env.PLANNOTATOR_TEST_SANDBOX;
+    expect(await names(true, listReferenceSkills, false)).toContain("outside-skill");
+    expect(await names(false, listReferenceSkills, true)).toContain("outside-skill");
+  });
+
   test("no skills installed: an empty list, never an error", async () => {
     const w = await setup();
     rmSync(join(w.home), { recursive: true, force: true });
     const answer = await w.get("/api/inbox/skills");
-    expect(answer).toMatchObject({ status: 200, body: { skills: [] } });
+    expect(answer.status).toBe(200);
+    expect(answer.body.skills.filter((s: Json) => s.root !== "plannotator")).toEqual([]);
+  });
+
+  test("async discovery matches sync discovery and listRepoReferenceSkills skips global roots", async () => {
+    const w = await setup();
+    const project = join(w.root, "project");
+    skill(join(project, ".agents", "skills"), "deploy-notes", "description: How this repo ships.\n", "# Deploy\n");
+    expect(await listReferenceSkillsAsync()).toEqual(listReferenceSkills());
+    expect(await listRepoReferenceSkillsAsync(project)).toEqual(listRepoReferenceSkills(project));
+    expect((await listRepoReferenceSkillsAsync(project)).map((s) => s.name)).toEqual(["deploy-notes", "project-only"]);
+  });
+
+  test("?thread=&project_only=1 skips global discovery and returns project_skills alone", async () => {
+    const w = await setup();
+    const project = join(w.root, "project");
+    skill(join(project, ".agents", "skills"), "deploy-notes", "description: How this repo ships.\n", "# Deploy\n");
+    let globalCalls = 0;
+    const cache = createInboxSkillsCache({
+      discoverGlobal: async () => {
+        globalCalls++;
+        return listReferenceSkillsAsync();
+      },
+      discoverRepo: listRepoReferenceSkillsAsync,
+    });
+    try {
+      const req = new Request("http://127.0.0.1/api/inbox/skills?thread=msg_1&project_only=1", {
+        headers: { "Sec-Fetch-Site": "same-origin" },
+      });
+      const res = (await inboxSkillsRouteAsync(req, new URL(req.url), {
+        cache,
+        threadRoot: (id) => (id === "msg_1" ? project : null),
+      }))!;
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as Json;
+      expect(globalCalls).toBe(0);
+      expect(body.skills).toBeUndefined();
+      expect(body.project_skills.map((s: Json) => s.name)).toEqual(["deploy-notes", "project-only"]);
+    } finally {
+      cache.stop();
+    }
+  });
+
+  test("createInboxSkillsCache deduplicates in-flight reads and serves stale-while-revalidate past TTL", async () => {
+    let now = 1_000;
+    let calls = 0;
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const cache = createInboxSkillsCache({
+      ttlMs: 5_000,
+      now: () => now,
+      discoverGlobal: () => {
+        calls++;
+        const version = calls;
+        return new Promise((resolve) => {
+          const done = () => resolve([{ name: `skill-v${version}`, root: "claude", humanOnly: false, dir: `/tmp/v${version}` }]);
+          if (version === 1) releaseFirst = done;
+          else releaseSecond = done;
+        });
+      },
+    });
+    try {
+      // Cold: two concurrent callers share one single-flight discovery.
+      const p1 = cache.getGlobal();
+      const p2 = cache.getGlobal();
+      expect(calls).toBe(1);
+      releaseFirst();
+      expect((await p1).map((s) => s.name)).toEqual(["skill-v1"]);
+      expect((await p2).map((s) => s.name)).toEqual(["skill-v1"]);
+
+      // Warm hit within TTL: no new discovery.
+      now += 2_000;
+      expect((await cache.getGlobal()).map((s) => s.name)).toEqual(["skill-v1"]);
+      expect(calls).toBe(1);
+
+      // Past TTL: returns stale v1 immediately and refreshes v2 in the background.
+      now += 4_000;
+      const stale = await cache.getGlobal();
+      expect(stale.map((s) => s.name)).toEqual(["skill-v1"]);
+      expect(calls).toBe(2);
+      releaseSecond();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect((await cache.getGlobal()).map((s) => s.name)).toEqual(["skill-v2"]);
+      expect(calls).toBe(2);
+    } finally {
+      cache.stop();
+    }
   });
 });

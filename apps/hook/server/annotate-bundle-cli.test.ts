@@ -39,6 +39,7 @@ function env(extra: Record<string, string> = {}): Record<string, string> {
   return {
     ...(process.env as Record<string, string>),
     PLANNOTATOR_CWD: root,
+    PLANNOTATOR_RELAY_URL: "http://127.0.0.1:9",
     PLANNOTATOR_DATA_DIR: join(root, "data"),
     PLANNOTATOR_PORT: "0",
     PLANNOTATOR_REMOTE: "0",
@@ -141,7 +142,8 @@ describe("annotate with several file paths", () => {
   }, 30_000);
 
   test("a strict gate opens several files as one review and approves them all", async () => {
-    const { proc, base } = start(["spec.md", "notes.md", "--gate", "--json", "--require-approval"], "bundle-2");
+    const out = join(root, "strict-bundle.json");
+    const { proc, base } = start(["spec.md", "notes.md", "--gate", "--json", "--require-approval", "--result-file", out], "bundle-2");
     const url = await base();
     expect((await (await fetch(`${url}/api/plan`)).json()).mode).toBe("annotate-bundle");
     const approved = await fetch(`${url}/api/approve`, {
@@ -151,7 +153,11 @@ describe("annotate with several file paths", () => {
     });
     expect(approved.ok).toBe(true);
     expect(await proc.exited).toBe(0);
-    expect(JSON.parse((await new Response(proc.stdout).text()).trim()).decision).toBe("approved");
+    const stdout = await new Response(proc.stdout).text();
+    const record = JSON.parse(stdout.trim());
+    expect(record.decision).toBe("approved");
+    expect(record.target).toEqual([join(root, "spec.md"), join(root, "notes.md")]);
+    expect(readFileSync(out, "utf8")).toBe(stdout);
   }, 30_000);
 
   test("an unsupported file among them is a startup error naming it", () => {

@@ -16,13 +16,14 @@
  * PLANNOTATOR_E2E_PROOF_DIR/replaced).
  */
 
-import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type Browser, type BrowserContext, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { SimAgent, scratchProject } from '../../scripts/inbox-sim';
 import { inboxScratch, removeInboxScratch } from './inbox-scratch';
 import { NO_BROWSER } from '../helpers/no-browser';
+import { replaceOnPurpose } from './inbox-replace-on-purpose';
 
 const repo = resolve(__dirname, '../..');
 const binary = resolve(process.env.PLANNOTATOR_E2E_BINARY ?? join(repo, '.local/plannotator'));
@@ -110,7 +111,7 @@ test.beforeAll(async ({ browser }: { browser: Browser }) => {
   mkdirSync(trap);
   writeFileSync(join(trap, 'tailscale'), "#!/bin/sh\necho 'inbox-replaced.spec: tailscale must not run' >&2\nexit 97\n");
   chmodSync(join(trap, 'tailscale'), 0o755);
-  const env = { PATH: `${trap}:${process.env.PATH ?? ''}`, HOME: root, PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER };
+  const env = { PATH: `${trap}:${process.env.PATH ?? ''}`, HOME: root, PLANNOTATOR_RELAY_URL: 'http://127.0.0.1:9', PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER };
   const started = spawnSync(binary, ['inbox', '--background'], { env, encoding: 'utf8', timeout: 60_000 });
   expect(started.status, started.stderr).toBe(0);
   const url = started.stdout.trim();
@@ -157,7 +158,9 @@ test('the person picks on question 1 and starts a reply', async () => {
 test('the agent replaces question 1 while the person types: the notice, the struck chip, the Quiet card, the subject', async () => {
   const { page, first, claude } = world;
   const [q1] = first.questions;
-  const sent = await claude.send({ project_path: world.billing, body: QUEUE, reply_to: first.message_id, supersedes: [`${first.message_id}/${q1!.key}`] });
+  // On purpose: question 1 carries the person's pick, so the agent names the revision the pick is at.
+  const supersedes = await replaceOnPurpose(world.url, first.thread_id, first.message_id, [q1!.key]);
+  const sent = await claude.send({ project_path: world.billing, body: QUEUE, reply_to: first.message_id, supersedes });
   expect(sent.superseded).toEqual([`${first.message_id}/${q1!.key}`]);
   const notice = page.locator('[data-replaced-notice]');
   await expect(notice).toContainText(/^Claude Code replaced question 1 at \d{1,2}:\d{2} [AP]M\. Your pick on it won't be sent\. See the new question$/);
@@ -239,7 +242,8 @@ test('a whole message withdrawn: the held list says "1 new"; shown, the row leav
   await expect(row).toHaveAttribute('data-section', 'stopped');
   // Looked at once, so the withdrawal is the only news.
   await row.click();
-  await expect(page.locator('section.ib-pane h2.ib-subject')).toHaveText('Which way should the worker go on a Stripe 409?');
+  await expect(page.locator('section.ib-pane h2.ib-subject [data-header-name-words]')).toHaveText('refund-webhooks');
+  await expect(page.locator('section.ib-pane h2.ib-subject [data-header-after]')).toHaveText('Which way should the worker go on a Stripe 409?');
   await page.keyboard.press('Escape');
   await claude.send({
     project_path: world.billing,
@@ -247,7 +251,7 @@ test('a whole message withdrawn: the held list says "1 new"; shown, the row leav
     body: 'You settled this in our session: the jobs queue already retries a 409 with the same idempotency key, so neither question above applies any more.',
     supersedes: [String(second.message_id)],
   });
-  await expect(page.locator('[data-inbox-notice]')).toContainText('1 new in billing-svc');
+  await expect(page.locator('[data-inbox-notice]')).toContainText(/^.+ (asked|replied) in “/);
   await expect(row).toHaveAttribute('data-section', 'stopped');
   await shot('5-withdrawn-held');
   await page.locator('[data-inbox-notice]').click();
@@ -262,8 +266,9 @@ test('a whole message withdrawn: the held list says "1 new"; shown, the row leav
   const tags = pane.locator('[data-replaced-tag]');
   await expect(tags).toHaveText(['No longer applies', 'No longer applies']);
   await expect(pane.locator('[data-replaced-row]').first()).toContainText(/Claude Code said at \d{1,2}:\d{2} [AP]M that this no longer applies\. Read why/);
-  // The subject never followed a withdrawal.
-  await expect(pane.locator('h2.ib-subject')).toHaveText('Which way should the worker go on a Stripe 409?');
+  // The subject never followed a withdrawal (the bar shows the thread's name, the subject after it; its label carries both).
+  await expect(pane.locator('h2.ib-subject')).toHaveAccessibleName('refund-webhooks: Which way should the worker go on a Stripe 409?');
+  await expect(pane.locator('h2.ib-subject [data-header-after]')).toHaveText('Which way should the worker go on a Stripe 409?');
   await pane.locator('[data-replaced-row]').first().scrollIntoViewIfNeeded();
   await shot('7-no-longer-applies');
   expect(world.errors).toEqual([]);

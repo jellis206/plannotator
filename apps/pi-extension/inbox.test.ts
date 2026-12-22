@@ -17,7 +17,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { INBOX_NAME_THREAD_LINE, INBOX_NEW_THREAD_INSTRUCTION, INBOX_REMINDER_TEXT, INBOX_WAKE_INSTRUCTION, inboxWakeText } from "./generated/inbox/connection.ts";
+import { INBOX_NAME_THREAD_LINE, INBOX_NEW_THREAD_INSTRUCTION, INBOX_REMINDER_TEXT, INBOX_WAKE_CLOSING_LINE, INBOX_WAKE_INSTRUCTION, inboxWakeText } from "./generated/inbox/connection.ts";
 import { entriesCarryReminder, PI_INBOX_REMINDER_CUSTOM_TYPE } from "./inbox.ts";
 import { INBOX_INSTALL_TEXT } from "./generated/inbox/agent-link.ts";
 import {
@@ -40,6 +40,8 @@ import {
 } from "../../tests/helpers/inbox-world.ts";
 import { expectMeasuredCost } from "../../tests/helpers/inbox-tool-cost.ts";
 import { messageText, startScriptedModel, type ScriptedModel, type ScriptedRequest, type ScriptedTurn } from "../../tests/helpers/scripted-model.ts";
+import { realProcessTimeout } from "../../tests/helpers/real-process-timeout.ts";
+realProcessTimeout();
 
 /**
  * The last message of a request that is not the Inbox reminder: Pi appends the
@@ -465,13 +467,12 @@ describe.skipIf(!piRuns)("Pi ↔ Plannotator Inbox (the real Pi in RPC mode, a r
 		expect(lines[0]).toBe(`Plannotator Inbox: a reply (${replyId})`);
 		expect(wake).not.toContain(SUBJECT);
 		expect(lines[1]).toBe(INBOX_WAKE_INSTRUCTION);
-		const reply = (await thread(w, asked.thread_id)).messages.find((message) => message.id === replyId)!;
-		expect(wake).toBe(inboxWakeText({ id: replyId, thread_id: asked.thread_id, subject: null, body: reply.body }));
-		// The closing line: the thread and the tool as this host registered it (plannotator_inbox).
-		expect(lines.at(-1)).toBe(`[thread ${asked.thread_id} · more: plannotator_inbox read_thread · how it works: plannotator inbox --help]`);
+		// The details line names the thread; the closing line ends the wake.
+		expect(lines[2]).toStartWith(`[Thread ${asked.thread_id}: 2 messages, `);
+		expect(lines.at(-1)).toBe(INBOX_WAKE_CLOSING_LINE);
 		expect(wake).toContain(words);
-		const wakeRequest = m.requests.find((request) => lastMessage(request).text === wake);
-		expect(wakeRequest && lastMessage(wakeRequest).role).toBe("user");
+		const wakeRequest = await waitFor("the wake's model request", () => m.requests.find((request) => lastMessage(request).text === wake));
+		expect(lastMessage(wakeRequest).role).toBe("user");
 		w.proof(`Pi started the user message (followUp), and the model received it as the last user message:\n${wake}\n`);
 
 		const delivered = await waitFor("the delivery record", async () => (await thread(w, asked.thread_id)).messages.find((message) => message.id === replyId)?.delivery);
@@ -490,6 +491,32 @@ describe.skipIf(!piRuns)("Pi ↔ Plannotator Inbox (the real Pi in RPC mode, a r
 		w.proof(`the wake's answer (send_message with reply_to ${replyId}) landed in thread ${asked.thread_id}: Replied`);
 		await Bun.sleep(3_000);
 		expect(wakes(pi)).toHaveLength(1);
+	}, 120_000);
+
+	test("two replies sent while Pi works go in as one turn, once, and both are recorded as delivered", async () => {
+		const w = world("02b-two-replies-one-turn");
+		knob(w, true);
+		startInbox(w);
+		const busyTurn = gate();
+		const m = model(askingScript((request) => (lastMessage(request).role === "user" && lastMessage(request).text.includes("Work on it") ? { text: "Worked.", hold: busyTurn.promise } : null)));
+		const pi = await openPi(w, m);
+		await ask(pi, "Ask the person what to do on a 409.");
+		const asked = sentFrom(m);
+		await pi.client.prompt("Work on it");
+		await waitFor("the working turn", () => m.requests.some((request) => lastMessage(request).text.includes("Work on it")));
+		const ids = [await personSends(w, asked.message_id, "Retry with the same key."), await personSends(w, asked.message_id, "And log the body.")];
+		await Bun.sleep(1_500);
+		expect(wakes(pi)).toHaveLength(0);
+		busyTurn.release();
+		await waitFor("both recorded", async () => {
+			const messages = (await thread(w, asked.thread_id)).messages;
+			return ids.every((id) => messages.find((message) => message.id === id)?.delivery?.state === "delivered");
+		});
+		// Past Pi's 15 s look at a message that did not arrive: neither goes in again.
+		await Bun.sleep(17_000);
+		expect(wakes(pi)).toHaveLength(1);
+		expect(wakes(pi)[0]).toContain("Retry with the same key.");
+		expect(wakes(pi)[0]).toContain("And log the body.");
 	}, 120_000);
 
 	test("compose: Pi's poll carries its folder, so a session that never wrote is listed under its project; a thread the person starts for it arrives with the new-thread line and the answer lands in it", async () => {
@@ -597,10 +624,10 @@ describe.skipIf(!piRuns)("Pi ↔ Plannotator Inbox (the real Pi in RPC mode, a r
 		await waitFor("a wake in either process", () => wakes(first).length + wakes(second).length > 0);
 		await Bun.sleep(5_000);
 		expect(wakes(first).length + wakes(second).length).toBe(1);
-		expect(readdirSync(join(w.dataDir, "inbox", "claims"))).toEqual([replyId]);
+		expect(readdirSync(join(w.dataDir, "inbox", "claims"))).toEqual([`${replyId}.${first.sessionId}`]);
 		const delivered = (await thread(w, asked.thread_id)).messages.find((message) => message.id === replyId)?.delivery;
 		expect(delivered?.session).toBe(first.sessionId);
-		w.proof(`two Pi processes on session ${first.sessionId}: wakes ${wakes(first).length} + ${wakes(second).length} = 1, one claim (${replyId}), delivered at ${delivered?.at}`);
+		w.proof(`two Pi processes on session ${first.sessionId}: wakes ${wakes(first).length} + ${wakes(second).length} = 1, one claim (${replyId}.${first.sessionId}), delivered at ${delivered?.at}`);
 	}, 120_000);
 
 	test("two Pi processes on one session: the reply goes to the one the person works in, once, and follows them back to the other", async () => {
@@ -636,7 +663,7 @@ describe.skipIf(!piRuns)("Pi ↔ Plannotator Inbox (the real Pi in RPC mode, a r
 		await Bun.sleep(5_000);
 		expect(wakes(a)).toEqual([]);
 		expect(wakes(b)).toHaveLength(1);
-		expect(readdirSync(join(w.dataDir, "inbox", "claims"))).toEqual([replyId]);
+		expect(readdirSync(join(w.dataDir, "inbox", "claims"))).toEqual([`${replyId}.${a.sessionId}`]);
 		const delivered = (await thread(w, asked.thread_id)).messages.find((message) => message.id === replyId)?.delivery;
 		expect(delivered).toMatchObject({ state: "delivered", host: "pi", session: a.sessionId });
 		w.proof(`B's turn ended: the reply was delivered in B, once (wakes A 0, B 1; one claim ${replyId}; delivered at ${delivered?.at})`);

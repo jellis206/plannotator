@@ -13,6 +13,7 @@
  *                        "qwen-code", "dsh".
  */
 
+import { rememberDeniedPlanPort, takeDeniedPlanPort } from "@plannotator/shared/storage";
 import { crossOriginRefusalBody, isSameOriginOrNoOrigin } from "@plannotator/shared/request-origin";
 import { likelyAppHtmlEncoding, prewarmAppHtml } from "@plannotator/shared/app-html";
 import { openPackedApp, packedAppResponse } from "@plannotator/shared/packed-app";
@@ -44,6 +45,7 @@ import {
   saveAnnotations,
   saveFinalSnapshot,
   saveToHistory,
+  samePlanText,
   getPlanVersion,
   getPlanVersionPath,
   getVersionCount,
@@ -53,15 +55,15 @@ import {
   type ArchivedPlan,
 } from "./storage";
 import { getRepoInfo } from "./repo";
-import { createRefCards, refCardRouteResponse, type RefRunner } from "./ref-cards";
+import { createRefCardsWithLinear, refCardRouteResponse, type RefRunner } from "./ref-cards";
 import { detectProjectName } from "./project";
-import { agentSwitchConfigToSave, agentToolSaveFailed, cookieHostConfigWrite, loadConfig, saveConfig, detectGitUser, getServerConfig, resolveAIEnabled, resolveFeedbackHistory } from "./config";
+import { agentSwitchConfigToSave, agentToolSaveFailed, cookieHostConfigWrite, loadConfig, saveConfig, saveFirstRunSeen, permissionModeToSave, detectGitUser, getServerConfig, parseDisplayOptionsConfig, resolveAIEnabled, resolveFeedbackHistory, resolvePasteApiUrl, resolveShareBaseUrl, resolveSharingEnabled } from "./config";
 import { getAutoUpdateAdvert, getUpdateAdvert, handleUpdateRoute } from "./auto-update";
 import { appendFeedbackRecord, type FeedbackDecision } from "@plannotator/shared/feedback-archive";
-import { isFaviconStyle, type FaviconStyle } from "@plannotator/shared/favicon";
 import { readImprovementHook, getImprovementHookExpectedPath } from "@plannotator/shared/improvement-hooks";
 import { composeImproveContext } from "@plannotator/shared/pfm-reminder";
-import { handleImage, handleUpload, handleAgents, handleServerReady, handleDraftSave, handleDraftLoad, handleDraftDelete, handleApiNotFound, handleFavicon, handleReferenceSkills, handleReferenceSkillContent, handleSaveNotes, readDraftGenerationFromBody, type OpencodeClient } from "./shared-handlers";
+import { handleAnnotateMedia, handleImage, handleStarAsk, handleUsageCount, handleLaunchSwitch, handleUpload, handleAgents, handleServerReady, handleDraftSave, handleDraftLoad, handleDraftDelete, missingDraftResponse, handleApiNotFound, handleFavicon, handleCustomThemesScript, customThemesPage, handleReferenceSkills, handleReferenceSkillContent, handleSaveNotes, readDraftGenerationFromBody, type OpencodeClient } from "./shared-handlers";
+import { launchSwitchService } from "@plannotator/shared/launch-switch";
 import { contentHash, deleteDraft, loadDraft } from "./draft";
 import { handleDoc, handleDocExists, handleObsidianVaults, handleObsidianFiles, handleObsidianDoc, handleFileBrowserFiles } from "./reference-handlers";
 import { closeAllFileBrowserWatchers, handleFileBrowserFilesStream } from "./reference-watch";
@@ -69,12 +71,13 @@ import { warmFileListCache } from "@plannotator/shared/resolve-file";
 import { createEditorAnnotationHandler } from "./editor-annotations";
 import { createExternalAnnotationHandler } from "./external-annotations";
 import { isWSL } from "./browser";
+import { takePresentation } from "@plannotator/shared/presenter";
 import { agentToolHostForServer, createAIRuntime } from "./ai-runtime";
 import { handleHostControl, resolveHostControlToken, type HostControl } from "./host-control";
 import { countUnsentDraftComments } from "@plannotator/shared/host-control";
 import { isAIEndpointPath, isLongLivedAIEndpointPath, type AIEndpoints, type SessionBridge } from "@plannotator/ai";
 import { isArchiveDocumentMutation } from "@plannotator/shared/archive-mode";
-import { isThisMachineRequest } from "./this-machine";
+import { isSshTunnelRequest, isThisMachineRequest, notePeer } from "./this-machine";
 import { getAllowedRootPaths, isDocServeAllowed, isPlanLinkedDocPath, readPlanFile } from "@plannotator/shared/doc-resolve";
 import { isReferenceReadPath, referenceReadRefusal } from "@plannotator/shared/reference-reader";
 import { createDocumentDraftStore, documentDraftIndexKey, loadSessionDraftWithDocuments } from "@plannotator/shared/annotate-draft";
@@ -163,6 +166,15 @@ export interface ServerOptions {
    * Default false, so an unknown host is never offered a row that loses text.
    */
   approvalNotesSupported?: boolean;
+  /**
+   * Claude Code only: the host can leave the decision to Claude Code's own
+   * plan dialog. Advertised on /api/plan as `hostDialogApproval: true`, which
+   * offers "Decide in Claude Code instead"; `POST /api/host-dialog` then
+   * closes the review with no decision (`toHostDialog`): nothing approved,
+   * nothing archived. Absent reads as false (every other host, and the Pi
+   * server, which never hosts Claude Code): the route answers 404.
+   */
+  hostDialogApproval?: boolean;
 }
 
 /** What `updatePlan` did with a revised plan pushed into the open review. */
@@ -193,6 +205,9 @@ export interface ServerResult {
      *  (`answersOnly: true` on /api/deny). Consumers pick the
      *  `plan.answered` prompt through `composePlanDeniedMessage`. */
     answersOnly?: boolean;
+    /** "Decide in Claude Code instead" (`approved` false): not a decision.
+     *  The host leaves it to Claude Code's own plan dialog. */
+    toHostDialog?: true;
   }>;
   /** Wait for user to close (archive mode only) */
   waitForDone?: () => Promise<void>;
@@ -241,20 +256,34 @@ async function historyProjects(historyRoot: string | undefined): Promise<string[
 export async function startPlannotatorServer(
   options: ServerOptions
 ): Promise<ServerResult> {
-  const { origin, htmlContent, permissionMode, sharingEnabled = true, shareBaseUrl, pasteApiUrl, onReady, mode, customPlanPath, planFilePath } = options;
+  const { origin, htmlContent, permissionMode, onReady, mode, customPlanPath, planFilePath } = options;
+  // Managed settings win over what the caller passed (packages/shared/config.ts, "Managed settings").
+  const sharingEnabled = resolveSharingEnabled(loadConfig(), process.env, options.sharingEnabled ?? true);
+  const shareBaseUrl = resolveShareBaseUrl(options.shareBaseUrl);
+  const pasteApiUrl = resolvePasteApiUrl(options.pasteApiUrl);
   const approvalNotesSupported = options.approvalNotesSupported === true;
+  const hostDialogApproval = options.hostDialogApproval === true;
   // `plan`, its slug, file trust and version diff are `let`: a host with
   // `planRevisions` pushes revised plans into the open review (updatePlan).
   let plan = options.plan;
   let planFile = mode === "archive" ? null : readPlanFile(planFilePath, plan);
+  // Linked documents this review served: their folders may play local videos.
+  const servedMediaDocuments = new Set<string>();
   // Bumped by every accepted updatePlan; decisions echo the revision the tab
   // shows and a stale one is refused (409), so nobody approves unseen text.
   let planRevision = 0;
   let decisionSettled = false;
-  // Set the moment a decision passes the revision check, before its awaits
-  // (note integrations): updatePlan then refuses, so the plan a decision
-  // names cannot be swapped while that decision is still being recorded.
-  let decisionClaimed = false;
+  // What settled it: a later decision from another tab is told (`duplicate`), so its page shows what really happened.
+  let settledAs: "approved" | "denied" | "handed-over" | undefined;
+  const duplicateBody = () => ({ ok: true, duplicate: true, ...(settledAs ? { decision: settledAs } : {}) });
+  // Hold the revision while a decision awaits note integrations. Count claims
+  // so one failed save cannot release another request still in progress.
+  let decisionClaims = 0;
+  const planSaveFailed = (error: unknown): Response => {
+    decisionClaims -= 1;
+    console.error("[plannotator] Failed to save plan:", error);
+    return Response.json({ error: "Could not save the plan. Check the plan save directory and retry." }, { status: 500 });
+  };
   // Stale-tab guard (packages/core/server-session.ts): advertised on
   // /api/plan, echoed by every decision; a different nonce is a tab left open
   // on a port a NEW server now owns, refused with 409 session_mismatch. A
@@ -270,12 +299,12 @@ export async function startPlannotatorServer(
       unsentAnnotations: draftKey
         ? countUnsentDraftComments(loadDraft(draftKey)) + (planDocumentDrafts?.countUnsent(countUnsentDraftComments) ?? 0)
         : 0,
-      decided: decisionSettled || decisionClaimed,
+      decided: decisionSettled || decisionClaims > 0,
     }),
   };
 
   const isRemote = isRemoteSession();
-  const app = openPackedApp(htmlContent);
+  const app = openPackedApp(htmlContent, { page: (html) => customThemesPage(html) });
   // The localhost subdomain this session is advertised at (#2184), read once:
   // the one extra name the loopback Host checks accept.
   const localHostname = getLocalUrlHostname();
@@ -283,7 +312,7 @@ export async function startPlannotatorServer(
   const notionAvailable = isNotionAvailable(isRemote);
   // Hover cards for issue, PR and MR links (ref-cards.ts): nothing runs until a card is asked for,
   // and never in remote mode, where anyone who reaches the URL could drive the user's gh / glab.
-  const refCards = createRefCards(options.refRunner ? { run: options.refRunner } : {});
+  const refCards = createRefCardsWithLinear(options.refRunner);
   const wslFlag = await isWSL();
   const gitUser = detectGitUser();
 
@@ -328,7 +357,7 @@ export async function startPlannotatorServer(
   let historySlug = "";
 
   // Lazy cache for in-session archive browsing (plan review sidebar tab)
-  let cachedArchivePlans: ReturnType<typeof listArchivedPlans> | null = null;
+  let cachedArchive: { customPath?: string; plans: ArchivedPlan[] } | null = null;
 
   // Plan-specific: repo info, version history, decision promise
   let repoInfo: Awaited<ReturnType<typeof getRepoInfo>> | null = null;
@@ -344,6 +373,7 @@ export async function startPlannotatorServer(
     agentSwitch?: string;
     permissionMode?: string;
     answersOnly?: boolean;
+    toHostDialog?: true;
   }) => void;
   let decisionPromise: Promise<{
     approved: boolean;
@@ -352,6 +382,7 @@ export async function startPlannotatorServer(
     agentSwitch?: string;
     permissionMode?: string;
     answersOnly?: boolean;
+    toHostDialog?: true;
   }>;
 
   if (mode !== "archive") {
@@ -440,6 +471,9 @@ export async function startPlannotatorServer(
     }, { status: 409 });
 
   const requestHostGuard = createRequestHostGuard();
+  // The launch switch's reader (packages/shared/launch-switch.ts): in the background, never awaited.
+  launchSwitchService().start();
+  const reusePort = mode !== "archive" && !isRemote && !process.env.PLANNOTATOR_PORT;
   const server = await startBunServerOnAvailablePort((port) =>
     Bun.serve(withPlannotatorServerHeader({
         hostname: getServerHostname(),
@@ -449,6 +483,8 @@ export async function startPlannotatorServer(
         idleTimeout: 0,
 
         async fetch(req, server) {
+          // Who sent it (an SSH session answers its own tunnel as local: this-machine.ts).
+          notePeer(req, server);
           // Host allowlist first, before any route (request-host-guard.ts).
           const hostRefusal = requestHostGuard.check(req);
           if (hostRefusal) return hostRefusal;
@@ -492,11 +528,13 @@ export async function startPlannotatorServer(
           }
 
           // API: List archived plans (from ~/.plannotator/plans/)
-          // Cached for session lifetime — new plans won't appear during a single review
+          // Keep just the last directory. Clients can have different plan save settings.
           if (url.pathname === "/api/archive/plans" && req.method === "GET") {
             const customPath = url.searchParams.get("customPath") || undefined;
-            if (!cachedArchivePlans) cachedArchivePlans = listArchivedPlans(customPath);
-            return Response.json({ plans: cachedArchivePlans });
+            if (!cachedArchive || cachedArchive.customPath !== customPath) {
+              cachedArchive = { customPath, plans: listArchivedPlans(customPath) };
+            }
+            return Response.json({ plans: cachedArchive.plans });
           }
 
           // API: Get a specific archived plan
@@ -539,7 +577,7 @@ export async function startPlannotatorServer(
                 ...getUpdateAdvert(origin, { exposed: isRemote }),
               });
             }
-            return Response.json({ plan, origin, permissionMode, approvalNotesSupported, sharingEnabled, shareBaseUrl, pasteApiUrl, repoInfo, previousPlan, versionInfo, serverSession, ...(planDocumentDrafts ? { documentDrafts: true } : {}),...(options.planRevisions ? { planRevision } : {}), ...(currentPlanPath ? { planPath: currentPlanPath } : {}), projectRoot: process.cwd(), planDir: planFile?.dir, ...(planFile ? { planFilePath: planFile.path } : {}), isWSL: wslFlag, ...(notionAvailable ? { notion: true } : {}), serverConfig: getServerConfig(gitUser, agentToolHostForServer(options.sessionBridge, options.opencodeToolCapable), { cookieHost: !isRemote }), ...getAutoUpdateAdvert(), ...getUpdateAdvert(origin, { exposed: isRemote }) });
+            return Response.json({ plan, origin, permissionMode, approvalNotesSupported, ...(hostDialogApproval ? { hostDialogApproval: true } : {}), sharingEnabled, shareBaseUrl, pasteApiUrl, repoInfo, previousPlan, versionInfo, serverSession, ...(planDocumentDrafts ? { documentDrafts: true } : {}),...(options.planRevisions ? { planRevision } : {}), ...(currentPlanPath ? { planPath: currentPlanPath } : {}), projectRoot: process.cwd(), planDir: planFile?.dir, ...(planFile ? { planFilePath: planFile.path } : {}), isWSL: wslFlag, ...(notionAvailable ? { notion: true } : {}), serverConfig: getServerConfig(gitUser, agentToolHostForServer(options.sessionBridge, options.opencodeToolCapable), { cookieHost: !isRemote }), ...getAutoUpdateAdvert(), ...getUpdateAdvert(origin, { exposed: isRemote }) });
           }
 
           // API: The live plan revision (open reviews that receive revised plans)
@@ -553,8 +591,14 @@ export async function startPlannotatorServer(
             if (!isSameOriginRequest(req)) return Response.json(crossOriginRefusalBody(), { status: 403 });
             return handleDoc(req, {
               planFile,
+              onDocumentServed: (path) => servedMediaDocuments.add(path),
               anyPath: isThisMachineRequest(req),
             });
+          }
+
+          // API: A linked document's local <video> (HtmlBlock rewrites its src here)
+          if (url.pathname === "/api/annotate-media" && req.method === "GET") {
+            return handleAnnotateMedia(req, url, servedMediaDocuments);
           }
 
           // API: Batch existence check for code-file paths the renderer detected
@@ -590,7 +634,7 @@ export async function startPlannotatorServer(
           if (updateRoute) return updateRoute;
 
           // API: a hover card's data for an issue, PR or MR link (GET /api/ref, ref-cards.ts).
-          const refRoute = await refCardRouteResponse(req, url, refCards, { enabled: !isRemote, serverSession });
+          const refRoute = await refCardRouteResponse(req, url, refCards, { enabled: isRemote ? isSshTunnelRequest : true, serverSession });
           if (refRoute) return refRoute;
 
           // API: Update user config (write-back to ~/.plannotator/config.json)
@@ -599,7 +643,7 @@ export async function startPlannotatorServer(
               return Response.json({ error: "Cross-origin config writes are not allowed" }, { status: 403 });
             }
             try {
-              const body = (await req.json()) as { agentSwitch?: unknown; displayName?: string; diffOptions?: Record<string, unknown>; theme?: Record<string, unknown>; favicon?: FaviconStyle; autoUpdate?: unknown; updateCheck?: unknown; agentTool?: unknown; conventionalComments?: boolean; conventionalLabels?: unknown[] | null; pfmReminder?: boolean };
+              const body = (await req.json()) as { agentSwitch?: unknown; displayName?: string; diffOptions?: Record<string, unknown>; displayOptions?: unknown; theme?: Record<string, unknown>; autoUpdate?: unknown; updateCheck?: unknown; agentTool?: unknown; conventionalComments?: boolean; conventionalLabels?: unknown[] | null; quickLabels?: unknown[] | null; pfmReminder?: boolean };
               const toSave: Record<string, unknown> = {};
               // OpenCode's agent switch (#1390): a known shape or nothing is saved.
               const agentSwitch = agentSwitchConfigToSave(body);
@@ -607,25 +651,49 @@ export async function startPlannotatorServer(
               if (agentSwitch !== undefined) toSave.agentSwitch = agentSwitch;
               if (body.displayName !== undefined) toSave.displayName = body.displayName;
               if (body.diffOptions !== undefined) toSave.diffOptions = body.diffOptions;
+              // The plan / annotate Display settings and the markdown selection mode: a plain object or nothing is saved.
+              if (body.displayOptions !== undefined) {
+                const displayOptions = parseDisplayOptionsConfig(body.displayOptions);
+                if (!displayOptions) return Response.json({ error: "Invalid displayOptions" }, { status: 400 });
+                toSave.displayOptions = displayOptions;
+              }
               if (body.theme !== undefined) toSave.theme = body.theme;
-              if (isFaviconStyle(body.favicon)) toSave.favicon = body.favicon;
               if (typeof body.autoUpdate === "boolean") toSave.autoUpdate = body.autoUpdate;
               if (typeof body.updateCheck === "boolean") toSave.updateCheck = body.updateCheck;
               // The agent tool switch: boolean only; it applies to the next session.
               if (typeof body.agentTool === "boolean") toSave.agentTool = body.agentTool;
               if (body.conventionalComments !== undefined) toSave.conventionalComments = body.conventionalComments;
               if (body.conventionalLabels !== undefined) toSave.conventionalLabels = body.conventionalLabels;
+              if (body.quickLabels !== undefined) toSave.quickLabels = body.quickLabels;
               if (body.pfmReminder !== undefined) toSave.pfmReminder = body.pfmReminder;
+              // The permission mode chosen for after approval (#1052): a known mode or nothing is saved.
+              const permissionMode = permissionModeToSave(body);
+              if (permissionMode) toSave.permissionMode = permissionMode;
               // The cookie switch (#2184): its own write, which never replaces another urlHost;
               // refused in remote mode and --tailscale sessions.
               const cookieHostWrite = cookieHostConfigWrite((body as { cookieHost?: unknown }).cookieHost, isRemote);
               if (cookieHostWrite && cookieHostWrite.status !== 200) return Response.json(cookieHostWrite.body, { status: cookieHostWrite.status });
               if (Object.keys(toSave).length > 0 && !saveConfig(toSave as Parameters<typeof saveConfig>[0])) return Response.json({ error: "config.json could not be saved; nothing changed. A config.json that is not valid JSON is never written over: fix or remove it." }, { status: 500 });
               if (agentToolSaveFailed(toSave)) return Response.json({ error: "Could not save the setting to config.json." }, { status: 500 });
+              // The one-time dialogs seen (#1052), after the settings: a failure only warns, never fails the request.
+              saveFirstRunSeen((body as { firstRunSeen?: unknown }).firstRunSeen);
               return Response.json(cookieHostWrite ? cookieHostWrite.body : { ok: true });
             } catch {
               return Response.json({ error: "Invalid request" }, { status: 400 });
             }
+          }
+
+          // The "Star the repo" ask on the done screen (packages/shared/star-ask.ts).
+          if (url.pathname.startsWith("/api/star-ask/")) {
+            return (await handleStarAsk(req, url, "plan", { remote: isRemote })) ?? handleApiNotFound(url.pathname);
+          }
+          // The toolbar's counts for the anonymous usage totals (packages/shared/usage-report.ts).
+          const usageCounted = await handleUsageCount(req, url, "plan");
+          if (usageCounted) return usageCounted;
+
+          // The launch switch's one-time dialog (packages/shared/launch-switch.ts).
+          if (url.pathname.startsWith("/api/launch-switch/")) {
+            return (await handleLaunchSwitch(req, url)) ?? handleApiNotFound(url.pathname);
           }
 
           // API: Serve images (local paths or temp uploads)
@@ -729,10 +797,7 @@ export async function startPlannotatorServer(
             if (!planDocumentDrafts) return handleDraftLoad(draftKey);
             const loaded = loadSessionDraftWithDocuments({ patchKey: draftKey }, planDocumentDrafts);
             if (loaded.found) return Response.json(loaded.draft);
-            return Response.json(
-              { found: false, ...(loaded.draftGeneration !== null ? { draftGeneration: loaded.draftGeneration } : {}) },
-              { status: 404 },
-            );
+            return missingDraftResponse(loaded.draftGeneration);
           }
 
           // API: per-document draft copies of the plan's linked documents
@@ -808,8 +873,10 @@ export async function startPlannotatorServer(
             let draftGeneration: number | undefined;
             const rawApproveBody = (await req.json().catch(() => ({}))) as Record<string, unknown> | null;
             if (checkServerSession(rawApproveBody, serverSession) === "mismatch") return Response.json(serverSessionMismatchBody(), { status: 409 });
+            // Match Pi: a retry before shutdown must not archive a second decision.
+            if (decisionSettled) return Response.json(duplicateBody());
             if (isStaleRevision(rawApproveBody)) return staleRevisionResponse();
-            decisionClaimed = true;
+            decisionClaims += 1;
             try {
               const body = (rawApproveBody ?? {}) as {
                 obsidian?: ObsidianConfig;
@@ -875,11 +942,15 @@ export async function startPlannotatorServer(
             // Save annotations and final snapshot (if enabled)
             let savedPath: string | undefined;
             if (planSaveEnabled) {
-              const annotations = feedback || "";
-              if (annotations) {
-                saveAnnotations(slug, annotations, planSaveCustomPath);
+              try {
+                const annotations = feedback || "";
+                if (annotations) {
+                  saveAnnotations(slug, annotations, planSaveCustomPath);
+                }
+                savedPath = saveFinalSnapshot(slug, "approved", plan, annotations, planSaveCustomPath);
+              } catch (error) {
+                return planSaveFailed(error);
               }
-              savedPath = saveFinalSnapshot(slug, "approved", plan, annotations, planSaveCustomPath);
             }
 
             // Archive the submission BEFORE the draft (the reviewer's other
@@ -896,8 +967,28 @@ export async function startPlannotatorServer(
             // Use permission mode from client request if provided, otherwise fall back to hook input
             const effectivePermissionMode = requestedPermissionMode || permissionMode;
             decisionSettled = true;
+            settledAs = "approved";
             resolveDecision({ approved: true, feedback, savedPath, agentSwitch, permissionMode: effectivePermissionMode });
             return Response.json({ ok: true, savedPath });
+          }
+
+          // API: "Decide in Claude Code instead": close with no decision; the
+          // host leaves it to Claude Code's own plan dialog. Not an approval:
+          // no plan snapshot, no feedback-archive line, no integrations. The
+          // draft goes (the tab warned about unsent comments first), as with Close.
+          if (url.pathname === "/api/host-dialog" && req.method === "POST" && hostDialogApproval) {
+            const rawBody = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+            if (checkServerSession(rawBody, serverSession) === "mismatch") return Response.json(serverSessionMismatchBody(), { status: 409 });
+            // An Approve or Deny already saving (another tab) decides: wait for it, then say which.
+            while (decisionClaims > 0 && !decisionSettled) await Bun.sleep(50);
+            if (decisionSettled) return Response.json(duplicateBody());
+            if (isStaleRevision(rawBody)) return staleRevisionResponse();
+            deleteDraft(draftKey, readDraftGenerationFromBody(rawBody ?? {}));
+            planDocumentDrafts?.settle(url.searchParams.get("client"));
+            decisionSettled = true;
+            settledAs = "handed-over";
+            resolveDecision({ approved: false, toHostDialog: true });
+            return Response.json({ ok: true });
           }
 
           // API: Deny with feedback
@@ -909,8 +1000,9 @@ export async function startPlannotatorServer(
             let answersOnly = false;
             const rawDenyBody = (await req.json().catch(() => null)) as Record<string, unknown> | null;
             if (checkServerSession(rawDenyBody, serverSession) === "mismatch") return Response.json(serverSessionMismatchBody(), { status: 409 });
+            if (decisionSettled) return Response.json(duplicateBody());
             if (isStaleRevision(rawDenyBody)) return staleRevisionResponse();
-            decisionClaimed = true;
+            decisionClaims += 1;
             try {
               if (!rawDenyBody || typeof rawDenyBody !== "object") throw new Error("no body");
               const body = rawDenyBody as {
@@ -935,8 +1027,12 @@ export async function startPlannotatorServer(
             // Save annotations and final snapshot (if enabled)
             let savedPath: string | undefined;
             if (planSaveEnabled) {
-              saveAnnotations(slug, feedback, planSaveCustomPath);
-              savedPath = saveFinalSnapshot(slug, "denied", plan, feedback, planSaveCustomPath);
+              try {
+                saveAnnotations(slug, feedback, planSaveCustomPath);
+                savedPath = saveFinalSnapshot(slug, "denied", plan, feedback, planSaveCustomPath);
+              } catch (error) {
+                return planSaveFailed(error);
+              }
             }
 
             archivePlanDecision("denied", feedback);
@@ -944,12 +1040,15 @@ export async function startPlannotatorServer(
             deleteDraft(draftKey, draftGeneration);
             planDocumentDrafts?.settle(url.searchParams.get("client"));
             decisionSettled = true;
+            settledAs = "denied";
+            if (reusePort && boundPort) rememberDeniedPlanPort(project, historySlug, boundPort);
             resolveDecision({ approved: false, feedback, savedPath, ...(answersOnly ? { answersOnly: true } : {}) });
             return Response.json({ ok: true, savedPath });
           }
 
           // Favicon
-          if (url.pathname === "/favicon.png") return handleFavicon();
+          if (url.pathname === "/favicon.png" || url.pathname === "/favicon.ico") return handleFavicon(url.pathname);
+          if (url.pathname === "/plannotator-themes.js" && req.method === "GET") return handleCustomThemesScript(url.searchParams);
 
           // API 404 guard: unknown /api/* routes should return JSON, not HTML
           if (url.pathname.startsWith("/api/")) {
@@ -968,6 +1067,7 @@ export async function startPlannotatorServer(
           );
         },
     })),
+    reusePort ? takeDeniedPlanPort(project, historySlug) : undefined,
   );
 
   const port = server.port!;
@@ -975,12 +1075,20 @@ export async function startPlannotatorServer(
   const serverUrl = buildAdvertisedUrl(port);
   let stopPromise: Promise<void> | undefined;
   const stop = () => {
-    stopPromise ??= (async () => {
+    if (stopPromise) return stopPromise;
+    // Taken synchronously, before the port is released: a later server on the
+    // same URL must not have its presentation dismissed by this stop.
+    const presentation = takePresentation(serverUrl);
+    stopPromise = (async () => {
       try {
         closeAllFileBrowserWatchers();
         aiRuntime?.dispose();
       } finally {
-        await server.stop(true);
+        try {
+          await server.stop(true);
+        } finally {
+          await presentation?.dismiss();
+        }
       }
     })();
     return stopPromise;
@@ -988,7 +1096,7 @@ export async function startPlannotatorServer(
 
   // Remote sessions serve the app page compressed (#1617); start the likely
   // encoding (gzip over plain http) now so the first load does not wait.
-  if (isRemote) prewarmAppHtml(app.html, likelyAppHtmlEncoding(false));
+  if (isRemote) prewarmAppHtml(app.page(), likelyAppHtmlEncoding(false));
 
   // The cache warm must never gate the listening socket. Its async filesystem
   // walk yields between directories while requests remain serviceable.
@@ -1011,12 +1119,14 @@ export async function startPlannotatorServer(
     waitForDecision: () => decisionPromise,
     ...(donePromise && { waitForDone: () => donePromise }),
     updatePlan: (next) => {
-      if (mode === "archive" || decisionSettled || decisionClaimed) return null;
-      if (next === plan) return { revision: planRevision, version: versionInfo.version, unchanged: true };
-      // Same bookkeeping a resubmission gets from a fresh server.
-      slug = generateSlug(next);
-      historySlug = resolveHistorySlug(project, slug, { current: historySlug });
-      const historyResult = saveToHistory(project, historySlug, next);
+      if (mode === "archive" || decisionSettled || decisionClaims > 0) return null;
+      if (samePlanText(next, plan)) return { revision: planRevision, version: versionInfo.version, unchanged: true };
+      // A failed history write must leave both names attached to the plan still on screen.
+      const nextSlug = generateSlug(next);
+      const nextHistorySlug = resolveHistorySlug(project, nextSlug, { current: historySlug });
+      const historyResult = saveToHistory(project, nextHistorySlug, next);
+      slug = nextSlug;
+      historySlug = nextHistorySlug;
       currentPlanPath = historyResult.path;
       previousPlan = historyResult.version > 1 ? getPlanVersion(project, historySlug, historyResult.version - 1) : null;
       versionInfo = { version: historyResult.version, totalVersions: getVersionCount(project, historySlug), project };

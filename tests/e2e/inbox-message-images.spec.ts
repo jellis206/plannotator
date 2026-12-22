@@ -15,7 +15,7 @@
  * Build the binary first (see inbox.spec.ts), then `bun run test:e2e:inbox`.
  */
 
-import { expect, test, type Locator } from '@playwright/test';
+import { expect, test, type Locator } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -46,7 +46,7 @@ test('an agent message shows images from its project and from outside it; the pe
   const root = realpathSync(scratch);
   const dataDir = join(root, 'data');
   // `root` is the scratch HOME the Inbox runs under, never the real one.
-  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0' };
+  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_RELAY_URL: 'http://127.0.0.1:9', PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0' };
   const started = spawnSync(binary, ['inbox', '--background'], { env, encoding: 'utf8', timeout: 60_000 });
   expect(started.status, started.stderr).toBe(0);
   const url = started.stdout.trim();
@@ -99,12 +99,13 @@ test('an agent message shows images from its project and from outside it; the pe
     for (const alt of ['after the fix', 'html image']) {
       // A captured image is a button that opens the viewer (approval "inbox-image-viewer"): found by its alt text.
       const img = body.locator(`img[alt="${alt}"]`);
-      await expect(img).toHaveAttribute('src', route);
+      // Named by the bytes it was captured with (`h`), so a reload draws it from this browser's cache.
+      await expect(img).toHaveAttribute('src', new RegExp(`^${route.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}&h=[0-9a-f]{64}$`));
       await expectLoaded(img);
     }
     // The agent's image outside the project loads.
     const outside = body.locator('img[alt="outside"]');
-    await expect(outside).toHaveAttribute('src', `/api/inbox/messages/${id}/image?path=${encodeURIComponent('../outside.png')}`);
+    await expect(outside).toHaveAttribute('src', new RegExp(`^/api/inbox/messages/${id}/image\\?path=${encodeURIComponent('../outside.png').replace(/\./g, '\\.')}(?:&h=[0-9a-f]{64})?$`));
     await expectLoaded(outside);
     // So does the one in the hidden folder beside the project.
     await expectLoaded(body.locator('img[alt="beside"]'));

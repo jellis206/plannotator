@@ -12,7 +12,7 @@
  * e2e does. Agents are SimAgent over each machine's own `inbox mcp`.
  *
  * What is proved, in order:
- *  1. Never linked: no machine label, no Machines section, no away line and
+ *  1. Never linked: no machine label, no machine in the sidebar, no away line and
  *     no "Hide offline machines"; Settings → Machines says none is linked.
  *  2. Linked: the merged list labels another machine's rows like the project
  *     label ("billing-svc · MacBook"), this machine's not; Machines in the
@@ -27,14 +27,14 @@
  *     once when MacBook is back, and its agent gets it.
  *  5. The sidebar filter, and Hide offline machines.
  *  6. Unlink in Settings → Machines (Mini asleep: it is told at its next contact).
- *  7. The sidebar's Machines section goes with the last link: unlinked from
+ *  7. The sidebar's machine captions go with the last link: unlinked from
  *     MacBook's side, then (linked again) from Studio's Settings.
  *
  * Screenshots (light and dark at 1440×900, phone at 390) land in
  * PLANNOTATOR_MACHINES_SHOTS, else .local/proof/link-machines-window/.
  */
 
-import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type Browser, type BrowserContext, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -222,7 +222,7 @@ let macHeldThread = '';
 let macWaiting = '';
 let miniThread = '';
 
-test('1. never linked: no machine label, no Machines section, no away line, no "Hide offline machines"', async () => {
+test('1. never linked: no machine label, no machine in the sidebar, no away line, no "Hide offline machines"', async () => {
   const agent = await agentOn(studio);
   const sent = await agent.send({ project_path: scratchProject(studio.code, 'billing-svc'), subject: 'Refund webhook: retry or alert on a 409?', body: ask('Retry the 409 with the same key, or alert?', ['Retry', 'Alert']) });
   ownThread = sent.thread_id as string;
@@ -231,7 +231,9 @@ test('1. never linked: no machine label, no Machines section, no away line, no "
   await page.goto(studio.url);
   await expect(row(ownThread)).toBeVisible();
   await expect(label(ownThread)).toHaveText('billing-svc');
-  await expect(page.locator('[data-machines-section]')).toHaveCount(0);
+  // The sidebar's Agents is one flat list: no machine caption.
+  await expect(page.locator('[data-agents-section]')).toHaveAttribute('data-flat', '');
+  await expect(page.locator('[data-agents-section] [data-machine]')).toHaveCount(0);
   await expect(page.locator('[data-machine-away]')).toHaveCount(0);
   await expect(page.locator('.ib-lbody [data-away]')).toHaveCount(0);
   expect(await menuHasHideOffline()).toBe(false);
@@ -286,10 +288,32 @@ test('2b. the merged list labels another machine\'s rows like the project label;
   await expect(label(ownThread)).toHaveText('billing-svc');
   await expect(label(macThread)).toHaveText('billing-svc · MacBook');
   await expect(label(miniThread)).toHaveText('infra · Mini');
-  const machinesSection = page.locator('[data-machines-section]');
+  const machinesSection = page.locator('[data-agents-section]');
   await expect(machinesSection.locator('[data-machine] .ib-name')).toHaveText(['Studio', 'MacBook', 'Mini']);
   await shot('01-merged-list');
   await phoneShot('01-merged-list', '');
+
+  // Settings → Rows "Computer names on projects", on by default: off, a name only one project has reads bare and a
+  // name two share keeps its machine, after a reload too (the person's saved look); on again is the look above.
+  const computerNames = page.locator('[data-rows-control="computerNames"] [role="switch"]');
+  const flipComputerNames = async (to: 'true' | 'false') => {
+    await page.goto(`${studio.url}#settings/rows`);
+    await page.locator('[data-rows-more]').click();
+    await expect(computerNames).toHaveAttribute('aria-checked', to === 'true' ? 'false' : 'true');
+    const saved = page.waitForResponse((res) => res.url().includes('/api/inbox/settings') && res.request().method() === 'POST');
+    await computerNames.click();
+    await saved;
+    await expect(computerNames).toHaveAttribute('aria-checked', to);
+  };
+  await flipComputerNames('false');
+  await page.goto(studio.url);
+  await page.reload();
+  await expect(label(macThread)).toHaveText('billing-svc · MacBook');
+  await expect(label(miniThread)).toHaveText('infra');
+  await expect(label(ownThread)).toHaveText('billing-svc');
+  await flipComputerNames('true');
+  await page.goto(studio.url);
+  await expect(label(miniThread)).toHaveText('infra · Mini');
 
   await row(macThread).click();
   const pane = page.locator('section.ib-pane');
@@ -313,6 +337,60 @@ test("2c. a fresh load of another machine's thread opens it: a reload, and a new
     await expect(tab.locator('[data-thread-wait="missing"]')).toHaveCount(0);
   } finally {
     await tab.close();
+  }
+});
+
+test("2c. cold links in both directions read from the owner once, and the side chat is asked of the thread's own computer", async () => {
+  const refund = 'Refund webhook: retry or alert on a 409?';
+  for (const [viewer, owner, id, subject, width] of [
+    [studio, macbook, macThread, 'Ledger export: keep the CSV columns stable?', 1440],
+    [macbook, studio, ownThread, refund, 390],
+    [studio, studio, ownThread, refund, 1440],
+  ] as const) {
+    const tab = await context.newPage();
+    const reads: string[] = [];
+    const chat: string[] = [];
+    const failures: string[] = [];
+    const path = `/api/inbox/threads/${id}`;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    try {
+      await tab.setViewportSize({ width, height: 844 });
+      // Hold the list past the first read. Even this computer's own links must open while it is out.
+      await tab.route((url) => url.pathname === '/api/inbox/threads', async (route) => {
+        await held;
+        await route.continue();
+      });
+      tab.on('request', (request) => {
+        const url = new URL(request.url());
+        if (request.method() !== 'GET') return;
+        if (url.pathname.endsWith(`/threads/${id}`)) reads.push(url.pathname + url.search);
+        if (url.pathname.endsWith(`/threads/${id}/ask`)) chat.push(url.pathname);
+      });
+      tab.on('response', (response) => {
+        if (response.url().includes(id) && response.status() >= 400) failures.push(`${response.status()} ${response.url()}`);
+      });
+      const first = tab.waitForResponse((r) => new URL(r.url()).pathname.endsWith(`/threads/${id}`));
+      await tab.goto(`${viewer.url}#thread=${id}`);
+      const response = await first;
+      expect(response.status()).toBe(200);
+      expect(await response.headerValue('X-Plannotator-Thread-Owner')).toBe(viewer === owner ? null : owner.id);
+      expect(reads).toHaveLength(1);
+      if (viewer !== owner) expect(reads).not.toContain(path);
+      release();
+      await expect(tab.locator('section.ib-pane .ib-subject')).toHaveText(subject);
+      if (viewer === owner) await expect.poll(() => chat).toContain(`${path}/ask`);
+      else {
+        await expect(tab.locator('section.ib-pane [data-thread-machine]')).toHaveText(`On ${owner.name}`);
+        // Its chat is read there, never from this Inbox (a phone has no side chat).
+        if (width > 390) await expect.poll(() => chat).toContain(`/api/inbox/m/${owner.id}/threads/${id}/ask`);
+        expect(chat).not.toContain(`${path}/ask`);
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      release();
+      await tab.close();
+    }
   }
 });
 
@@ -357,6 +435,71 @@ test("3. answering MacBook's thread from Studio reaches MacBook's agent", async 
   expect(macMessage).not.toBe('');
 });
 
+test("3b. an HTML page on MacBook opens from Studio with its folder: in the viewer beside the thread, and in a new tab", async () => {
+  const onMac = await agentOn(macbook);
+  const project = scratchProject(macbook.code, 'pricing-site');
+  mkdirSync(join(project, 'site'), { recursive: true });
+  writeFileSync(join(project, 'site', 'pricing.html'), '<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="style.css"><title>Pricing</title></head><body><h1 id="title">Pricing</h1></body></html>');
+  writeFileSync(join(project, 'site', 'style.css'), '#title { color: rgb(102, 51, 153); }');
+  const sent = await onMac.send({ project_path: project, subject: 'Pricing page draft', body: 'The pricing page, with its stylesheet.', attachments: ['site/pricing.html'] });
+  const threadId = sent.thread_id as string;
+  const read = await json<{ thread: { messages: { id: string; attachments: { id: string }[] }[] } }>(studio, `/api/inbox/m/${macbook.id}/threads/${threadId}`);
+  const file = read.thread.messages.find((m) => m.id === sent.message_id)!.attachments[0]!;
+
+  // The viewer beside the thread: the page's stylesheet is read through Studio's forward to MacBook.
+  const forwarded = (r: { url(): string; status(): number }) => r.url().includes(`/api/inbox/m/${macbook.id}/html-assets/`) && r.url().endsWith('/style.css');
+  const styleInViewer = page.waitForResponse(forwarded);
+  await page.goto(`${studio.url}#thread=${threadId}`);
+  await expect(page.locator('section.ib-pane .ib-subject')).toHaveText('Pricing page draft');
+  await page.locator(`[data-attachment-id="${file.id}"]`).first().click();
+  expect((await styleInViewer).status()).toBe(200);
+
+  // "Open in" → Browser: the page in a tab of its own on Studio, through the forward, its stylesheet applied.
+  // The page's viewer has no header: Open in is in its toolbar's ⋯, as for a page on this machine.
+  await page.locator(`[data-attachment-pane="${file.id}"] [data-full-view-more]`).click();
+  const browser = page.locator(`[data-full-view-menu="${file.id}"] [data-open-in-item="browser"]`);
+  await expect(browser).toHaveAttribute('href', `/api/inbox/m/${macbook.id}/attachments/${file.id}/page`);
+  const [tab] = await Promise.all([context.waitForEvent('page'), browser.click()]);
+  try {
+    await tab.waitForLoadState();
+    expect(new URL(tab.url()).pathname).toMatch(new RegExp(`^/api/inbox/m/${macbook.id}/html-assets/[A-Za-z0-9_-]+/pricing\\.html$`));
+    await expect(tab.locator('#title')).toHaveText('Pricing');
+    await expect.poll(() => tab.locator('#title').evaluate((el) => getComputedStyle(el).color)).toBe('rgb(102, 51, 153)');
+    // The same sandbox as a page of this machine's own: an opaque origin with no network.
+    const again = await tab.reload();
+    expect(again!.headers()['content-security-policy']).toBe("sandbox allow-scripts allow-modals; connect-src 'none'");
+  } finally {
+    await tab.close();
+  }
+});
+
+test("3c. a Markdown file on MacBook shows its picture in Studio's viewer, and a link to the file next to it opens there", async () => {
+  const onMac = await agentOn(macbook);
+  const project = scratchProject(macbook.code, 'plan-docs');
+  mkdirSync(join(project, 'docs'), { recursive: true });
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+  writeFileSync(join(project, 'docs', 'shot.png'), png);
+  writeFileSync(join(project, 'docs', 'plan.md'), '# Plan\n\n![The checkout](shot.png)\n\nSee [the notes](notes.md).\n');
+  writeFileSync(join(project, 'docs', 'notes.md'), '# Notes\n\nNext to the plan.\n');
+  const sent = await onMac.send({ project_path: project, subject: 'Plan draft', body: 'The plan.', attachments: ['docs/plan.md'] });
+  const threadId = sent.thread_id as string;
+  const read = await json<{ thread: { messages: { id: string; attachments: { id: string }[] }[] } }>(studio, `/api/inbox/m/${macbook.id}/threads/${threadId}`);
+  const file = read.thread.messages.find((m) => m.id === sent.message_id)!.attachments[0]!;
+
+  // The picture next to the file, read through Studio's forward to MacBook, as for a file on Studio.
+  const pictured = page.waitForResponse((r) => r.url().includes(`/api/inbox/m/${macbook.id}/attachments/${file.id}/markdown-image`));
+  await page.goto(`${studio.url}#thread=${threadId}`);
+  await expect(page.locator('section.ib-pane .ib-subject')).toHaveText('Plan draft');
+  await page.locator(`[data-attachment-id="${file.id}"]`).first().click();
+  expect((await pictured).status()).toBe(200);
+  const pane = page.locator(`[data-attachment-pane="${file.id}"]`);
+  await expect.poll(() => pane.getByRole('img', { name: 'The checkout' }).evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(1);
+
+  // A link to the Markdown file next to it opens in the same pane, read from MacBook.
+  await pane.getByText('the notes', { exact: true }).click();
+  await expect(pane.locator('.ib-linkeddoc')).toContainText('Next to the plan.');
+});
+
 test('4. MacBook asleep: greyed rows under "MacBook asleep since"; an answer waits to send, then lands once when it is back', async () => {
   await page.goto(`${studio.url}#thread=${macHeldThread}`);
   const pane = page.locator('section.ib-pane');
@@ -373,7 +516,9 @@ test('4. MacBook asleep: greyed rows under "MacBook asleep since"; an answer wai
   await reply('Split it per account first; index after if it is still slow.');
   const held = pane.locator('[data-outbox]');
   await expect(held.locator('[data-outbox-line]')).toHaveText('Will send when MacBook is back');
-  await expect(held.locator('.ib-held-words')).toHaveText('Split it per account first; index after if it is still slow.');
+  // Drawn as the message it becomes, once.
+  await expect(held.locator('.ib-body')).toHaveText('Split it per account first; index after if it is still slow.');
+  await expect(held).toHaveCount(1);
   await expect(pane).not.toContainText(/Delivered/);
   await shot('03-asleep-held');
   await phoneShot('03-asleep', '');
@@ -436,7 +581,7 @@ test('5. the Machines filter, and Hide offline machines', async () => {
   await page.goto(studio.url);
   await expect(row(macAsk)).toBeVisible();
   await expect(row(miniThread)).toBeVisible();
-  const machines = page.locator('[data-machines-section]');
+  const machines = page.locator('[data-agents-section]');
   await machines.locator(`[data-machine="${macbook.id}"]`).click();
   await expect(page).toHaveURL(new RegExp(`#machine=${macbook.id}`));
   await expect(row(macAsk)).toBeVisible();
@@ -489,12 +634,13 @@ test('6. Settings → Machines: each machine with its state and version; Unlink 
   await page.goto(studio.url);
   await expect(row(ownThread)).toBeVisible();
   await expect(row(miniThread)).toHaveCount(0);
-  await expect(page.locator('[data-machines-section] [data-machine] .ib-name')).toHaveText(['Studio', 'MacBook']);
+  await expect(page.locator('[data-agents-section] [data-machine] .ib-name')).toHaveText(['Studio', 'MacBook']);
   expect(errors).toEqual([]);
 });
 
-test('7. the sidebar Machines section goes with the last link: unlinked from the other side, then from here', async () => {
-  const section = page.locator('[data-machines-section]');
+test("7. the sidebar's machine captions go with the last link: unlinked from the other side, then from here", async () => {
+  // Agents stays; its machine captions are what go, and it is one flat list again.
+  const section = page.locator('[data-agents-section] [data-machine]').first();
   await page.goto(studio.url);
   await expect(label(macWaiting)).toHaveText('stripe-sync · MacBook');
   await expect(section).toBeVisible();

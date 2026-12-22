@@ -5,39 +5,65 @@
  * messages (the messages never change: it is a second view of the same
  * thread, not a filter). A tile opens exactly what its tile in the message
  * opens: the same viewer and view rule; PDFs and other files download; a
- * guided review opens its reader. With a file open beside the thread, the
+ * guided review opens its reader; a live html block of a message's text opens
+ * its own page, big, with its own tools (htmlArtifactOpen.ts; it is not a
+ * file). With a file open beside the thread, the
  * grid stays in the thread's column with that file's tile ringed.
  *
  * Previews load only once a tile is near the screen: an image's thumbnail,
  * a video's first frame and length, the first lines of a document or code
  * file, a diagram drawn small, an HTML page drawn small in a frame that runs
  * no script, a typed face for anything else, the guide's own face.
+ *
+ * Pins (approval "inbox-artifact-stars"; the word is Pin): a card's pin (on
+ * hover, and always once pinned) marks it to come back to. The thread's pinned
+ * artifacts come first, small ("Pinned N", the newest pin first), then
+ * "Everything else"; with nothing pinned the grid is as it always was.
  */
 
-import { forwardRef, useEffect, useRef, useState } from 'react';
+import { forwardRef, memo, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { useShortcutScope } from '../panes/scope';
 import {
   formatInboxVideoTime,
   inboxAttachmentKindLabel,
+  isInboxTimedKind,
   readInboxAttachmentKind,
-  type InboxAttachmentKind,
   type InboxAttachmentState,
 } from '@plannotator/core/inbox-types';
-import { artifactKey, artifactMessageCount, artifactsNewestFirst, type Artifact, type FileArtifact, type GuideArtifact } from '../artifacts';
+import { artifactKey, artifactsNewestFirst, htmlArtifactName, type Artifact, type FileArtifact, type GuideArtifact, type HtmlArtifact } from '../artifacts';
+import { openHtmlArtifact } from '../htmlArtifactOpen';
+// What an html block's tile opens, drawn by its thread (Thread.tsx reads it from here).
+export { HtmlArtifactOpen } from './HtmlArtifactOpen';
 import { readableVersion } from '../attachments';
+import { artifactImageUrl } from '../images';
+import { TooltipArmed } from '@plannotator/ui/components/Tooltip';
+import { useGridSize } from './ArtifactSize';
+import { ArtifactGrid, type ArtifactGridHandle } from './ArtifactGrid';
 import { useInboxFileSource, type InboxFileSource } from '../fileSource';
 import { formatBytes, formatCount, fullTime, plural } from '../format';
-import { HostMark, Icon, type IconName } from '../icons';
-import { ArtifactDiagramFace } from './ArtifactDiagramFace';
+import { HostMark, Icon } from '../icons';
+import { ArtifactDiagramFace } from './artifactDiagramFaceLazy';
 import { opensInWindow, sizeLine } from './AttachmentTiles';
 import { FileName } from './FileName';
-import { OpenInTileMenu, type OpenInSurface } from './OpenIn';
+import { ReuseButton } from '../reuse';
+import { MiniArtifact } from './MiniArtifact';
+import { typedIcon } from './typedIcon';
+import { MiniMenus, TileMenu, type OpenInSurface } from './OpenIn';
 import { Tip } from './Tip';
+import { gridStep, isGridKey, type GridKey } from '../gridMove';
+import { inboxArtifactsShortcuts } from '../shortcuts/grid.shortcuts';
+import { threadPinnedKeys, useArtifactPins } from '../artifactPins';
+import { markOfFile, useThreadMarks } from '../data/artifactMarks';
+import { ARTIFACT_PIN_LOOK, ArtifactPinButton } from './ArtifactPinButton';
+import { isComposingKey, keyTarget, modalOpen } from '../shortcuts/guards';
 
 /** The words under a tile's name: "PNG image, 1280 × 800, 38.4 KB", "Code (.sql), 331 B", "WebM video · 0:03 · 48.2 KB". */
 export function artifactDetail(artifact: Artifact): string {
+  // An html block: an attached page's words ("HTML, 1.2 KB").
+  if (artifact.type === 'html') return `HTML, ${formatBytes(artifact.size)}`;
   if (artifact.type === 'guide') {
     const { guide } = artifact;
-    return `Guided review, ${plural(guide.sections, 'section')}, ${plural(guide.files, 'file')}`;
+    return `${guide.walkthrough ? 'Walkthrough' : 'Guided review'}, ${plural(guide.sections, 'section')}, ${plural(guide.files, 'file')}`;
   }
   const { attachment } = artifact;
   if (readInboxAttachmentKind(attachment.kind) === 'image') {
@@ -50,6 +76,7 @@ export function artifactDetail(artifact: Artifact): string {
 
 /** A file that is not what was sent any more, in a tile's short words, or null. */
 export function artifactChanged(attachment: InboxAttachmentState): { short: string; long: string } | null {
+  if (attachment.kind === 'plannotator-diagram') return null;
   if (attachment.unavailable) {
     return attachment.unavailable.code === 'attachment_missing'
       ? { short: 'No longer on disk', long: 'no longer on disk, the sent version opens' }
@@ -70,8 +97,10 @@ export function artifactChanged(attachment: InboxAttachmentState): { short: stri
  */
 export function artifactLabel(artifact: Artifact, comments: number): string {
   const from = `from ${artifact.fromPerson ? 'you' : artifact.sender} at ${artifact.sentAt}`;
+  if (artifact.type === 'html') return [htmlArtifactName(artifact), artifactDetail(artifact), from, 'shown in the message text'].join(', ');
   if (artifact.type === 'guide') {
     const { guide } = artifact;
+    if (guide.walkthrough) return `Walkthrough: ${guide.title}, ${plural(guide.sections, 'section')}, ${plural(guide.files, 'file')}, ${from}`;
     return `Guided review: ${guide.title}, ${plural(guide.sections, 'section')}, ${plural(guide.files, 'file')}, ${formatCount(guide.additions)} lines added, ${formatCount(guide.deletions)} removed, ${from}`;
   }
   const { attachment } = artifact;
@@ -89,40 +118,40 @@ export function artifactLabel(artifact: Artifact, comments: number): string {
     .join(', ');
 }
 
-/** A tile's preview loads once it comes this near the screen... */
-const LOAD_MARGIN = '300px 0px';
-/** ...and unloads (an HTML frame, a video, an image, a drawn diagram) once it is this far away. */
-const UNLOAD_MARGIN = '2000px 0px';
-
-/**
- * Whether a tile is on screen or near it: its preview is drawn then, never
- * for the whole grid at once, and dropped again once the tile is far off
- * screen, so a long thread never keeps every page frame and video alive.
- */
-function useNear<T extends Element>(): [React.RefObject<T | null>, boolean] {
-  const ref = useRef<T>(null);
-  const [near, setNear] = useState(false);
+/** Cards are windowed. Video metadata can still cost the whole file: only attach
+ * a source once the preview is visible and the person has stopped scrolling. */
+export function ArtifactVideo({ src, onError }: { src: string; onError: () => void }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  const [load, setLoad] = useState(false);
   useEffect(() => {
     const el = ref.current;
-    if (!el) return;
+    if (!el || load) return;
     if (typeof IntersectionObserver === 'undefined') {
-      setNear(true);
+      setLoad(true);
       return;
     }
-    const load = new IntersectionObserver((entries) => {
-      if (entries.some((e) => e.isIntersecting)) setNear(true);
-    }, { rootMargin: LOAD_MARGIN });
-    const unload = new IntersectionObserver((entries) => {
-      if (entries.every((e) => !e.isIntersecting)) setNear(false);
-    }, { rootMargin: UNLOAD_MARGIN });
-    load.observe(el);
-    unload.observe(el);
-    return () => {
-      load.disconnect();
-      unload.disconnect();
+    let timer: ReturnType<typeof setTimeout>;
+    const view = el.closest('.ib-artbody, .ib-wall');
+    const wait = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => setLoad(true), 160);
     };
-  }, []);
-  return [ref, near];
+    const observer = new IntersectionObserver(([entry]) => {
+      clearTimeout(timer);
+      view?.removeEventListener('scroll', wait);
+      if (entry?.isIntersecting) {
+        view?.addEventListener('scroll', wait, { passive: true });
+        wait();
+      }
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      clearTimeout(timer);
+      view?.removeEventListener('scroll', wait);
+    };
+  }, [load]);
+  return <video ref={ref} src={load ? src + '#t=0.001' : undefined} preload="metadata" muted playsInline tabIndex={-1} aria-hidden="true" onError={onError} />;
 }
 
 /** Text previews are read up to this size; a larger file keeps its typed face. */
@@ -132,7 +161,7 @@ const PREVIEW_CACHE_MAX = 48;
 /** Reads kept by file version: the grid opens, closes and scrolls back without reading again. */
 const previewCache = new Map<string, Promise<{ text: string; html: string | null }>>();
 
-function previewOf(source: InboxFileSource, attachment: InboxAttachmentState): Promise<{ text: string; html: string | null }> {
+export function previewOf(source: InboxFileSource, attachment: InboxAttachmentState): Promise<{ text: string; html: string | null }> {
   const version = readableVersion(attachment);
   const key = `${attachment.id}:${version}:${version === 'current' ? (attachment.current?.sha256 ?? '') : attachment.sent_sha256}`;
   let cached = previewCache.get(key);
@@ -151,17 +180,12 @@ function previewOf(source: InboxFileSource, attachment: InboxAttachmentState): P
 }
 
 /** A short type mark ("SQL", "MD", "PDF"): the extension, else the kind. */
-function typeMark(attachment: Pick<InboxAttachmentState, 'name' | 'kind'>): string {
+export function typeMark(attachment: Pick<InboxAttachmentState, 'name' | 'kind'>): string {
   const ext = /\.([A-Za-z0-9]{1,5})$/.exec(attachment.name)?.[1];
   return (ext ?? readInboxAttachmentKind(attachment.kind)).toUpperCase().slice(0, 5);
 }
 
-function typedIcon(kind: InboxAttachmentKind): IconName {
-  if (kind === 'video') return 'film';
-  if (kind === 'image') return 'photo';
-  if (kind === 'file') return 'cube';
-  return 'doc';
-}
+export { typedIcon };
 
 /** The first lines of a text file, as a document's face reads them: headings bold, nothing rendered. */
 function TextLines({ text, code }: { text: string; code: boolean }) {
@@ -188,7 +212,7 @@ function TextLines({ text, code }: { text: string; code: boolean }) {
 }
 
 /** An HTML page drawn small: its own markup in a frame that runs no script and takes no pointer or focus. */
-function PageFrame({ html }: { html: string }) {
+export function PageFrame({ html }: { html: string }) {
   const box = useRef<HTMLSpanElement>(null);
   const [scale, setScale] = useState(0.2);
   useEffect(() => {
@@ -209,9 +233,10 @@ function PageFrame({ html }: { html: string }) {
 }
 const PAGE_WIDTH = 1024;
 
-/** The face of a file: what it is, at a glance. */
-function FileFace({ artifact, near }: { artifact: FileArtifact; near: boolean }) {
+/** The face of a file: what it is, at a glance. Also the Artifacts wall's (ArtifactsWall.tsx). */
+function FileFace({ artifact }: { artifact: FileArtifact }) {
   const { attachment } = artifact;
+  const size = useGridSize();
   const source = useInboxFileSource();
   const kind = readInboxAttachmentKind(attachment.kind);
   const version = readableVersion(attachment);
@@ -220,11 +245,6 @@ function FileFace({ artifact, near }: { artifact: FileArtifact; near: boolean })
   const wantsText = kind === 'markdown' || kind === 'text' || kind === 'code' || kind === 'html' || kind === 'mermaid' || kind === 'graphviz';
   const small = (attachment.current?.size ?? attachment.size) <= PREVIEW_MAX_BYTES;
   useEffect(() => {
-    // Far off screen: the drawn preview goes (a page frame, a diagram); the read stays cached.
-    if (!near) {
-      setPreview(null);
-      return;
-    }
     if (!wantsText || !small || attachment.unavailable?.code === 'attachment_changed_type') return;
     let cancelled = false;
     previewOf(source, attachment).then(
@@ -234,7 +254,7 @@ function FileFace({ artifact, near }: { artifact: FileArtifact; near: boolean })
     return () => {
       cancelled = true;
     };
-  }, [near, wantsText, small, attachment]);
+  }, [wantsText, small, attachment, source]);
   const typed = (
     <span className="ib-art-typed">
       <Icon name={typedIcon(kind)} size={26} />
@@ -244,18 +264,30 @@ function FileFace({ artifact, near }: { artifact: FileArtifact; near: boolean })
   if (kind === 'image') {
     return (
       <span className="ib-art-prev ib-art-f-img" data-face="image">
-        {near && !failed ? <img src={source.imageUrl(attachment, version)} alt="" loading="lazy" decoding="async" draggable={false} onError={() => setFailed(true)} /> : typed}
+        {!failed ? <img src={artifactImageUrl(source.imageUrl(attachment, version), attachment.width, size, attachment.id)} alt="" loading="lazy" decoding="async" draggable={false} onError={() => setFailed(true)} /> : typed}
       </span>
     );
   }
   if (kind === 'video') {
     return (
       <span className="ib-art-prev ib-art-f-img" data-face="video">
-        {near && !failed ? (
-          <video src={`${source.videoUrl(attachment, version)}#t=0.001`} preload="metadata" muted playsInline tabIndex={-1} aria-hidden="true" onError={() => setFailed(true)} />
+        {!failed ? (
+          <ArtifactVideo src={source.videoUrl(attachment, version)} onError={() => setFailed(true)} />
         ) : (
           typed
         )}
+        <span className="ib-art-play" aria-hidden="true">
+          <Icon name="play" size={16} />
+        </span>
+        {attachment.duration_ms ? <span className="ib-art-dur">{formatInboxVideoTime(attachment.duration_ms / 1000)}</span> : null}
+      </span>
+    );
+  }
+  if (kind === 'audio') {
+    // A recording: its note and type, the play mark, and its length when the header gave one.
+    return (
+      <span className="ib-art-prev ib-art-f-audio" data-face="audio">
+        {typed}
         <span className="ib-art-play" aria-hidden="true">
           <Icon name="play" size={16} />
         </span>
@@ -295,54 +327,84 @@ function FileFace({ artifact, near }: { artifact: FileArtifact; near: boolean })
   );
 }
 
-function GuideFace({ artifact }: { artifact: GuideArtifact }) {
+/**
+ * An html block's face: its page drawn small as an attached page's is (`PageFrame`: no script, nothing from the web),
+ * only once the tile is near; until then, and on the Wall (no source there), the typed face of an HTML file. A
+ * dns-prefetch hint is not covered by the policy, so the page is told first not to prefetch.
+ */
+const NO_PREFETCH = '<meta http-equiv="x-dns-prefetch-control" content="off">';
+export function HtmlBlockFace({ source }: { source: string | null }) {
+  return (
+    <span className="ib-art-prev ib-art-f-page" data-face="html-block">
+      {source !== null ? (
+        <PageFrame html={`${NO_PREFETCH}${source}`} />
+      ) : (
+        <span className="ib-art-typed">
+          <Icon name={typedIcon('html')} size={26} />
+          <span>HTML</span>
+        </span>
+      )}
+      <span className="ib-art-ext">HTML</span>
+    </span>
+  );
+}
+
+export function GuideFace({ artifact }: { artifact: GuideArtifact }) {
   const { guide } = artifact;
   return (
     <span className="ib-art-prev ib-art-f-guide" data-face="guide">
       <span className="ib-art-g-ic">
         <Icon name="book" size={20} />
       </span>
-      <span className="ib-art-g-t">Guided review</span>
+      <span className="ib-art-g-t">{guide.walkthrough ? 'Walkthrough' : 'Guided review'}</span>
       <span className="ib-art-g-bars" aria-hidden="true">
         <s style={{ width: '72%' }} />
         <s style={{ width: '48%' }} />
         <s style={{ width: '86%' }} />
       </span>
-      <span className="ib-art-g-n">
-        <span className="ib-add">+{formatCount(guide.additions)}</span> <span className="ib-del">-{formatCount(guide.deletions)}</span>
-      </span>
+      {!guide.walkthrough && (
+        <span className="ib-art-g-n">
+          <span className="ib-add">+{formatCount(guide.additions)}</span> <span className="ib-del">-{formatCount(guide.deletions)}</span>
+        </span>
+      )}
     </span>
   );
 }
 
-function Tile({
+const Tile = memo(function Tile({
   artifact,
+  threadId,
   comments,
   current,
   openIn,
   onOpen,
   onOpenGuide,
+  onOpenHtml,
   onOpenAs,
 }: {
   artifact: Artifact;
+  /** The thread: its cards can be pinned. Absent (the tour): no pin. */
+  threadId?: string;
   comments: number;
   current: boolean;
   openIn?: OpenInSurface;
   onOpen: (artifact: FileArtifact) => void;
   onOpenGuide: (artifact: GuideArtifact) => void;
+  onOpenHtml: (artifact: HtmlArtifact) => void;
   onOpenAs?: (artifact: FileArtifact, view: 'full' | 'side') => void;
 }) {
-  const [ref, near] = useNear<HTMLLIElement>();
   const source = useInboxFileSource();
+  const [showTips, setShowTips] = useState(false);
   const key = artifactKey(artifact);
   const label = artifactLabel(artifact, comments);
   const changed = artifact.type === 'file' ? artifactChanged(artifact.attachment) : null;
   const downloads = artifact.type === 'file' && !opensInWindow(artifact.attachment);
-  const name = artifact.type === 'file' ? artifact.attachment.name : artifact.guide.title;
+  const name = artifact.type === 'file' ? artifact.attachment.name : artifact.type === 'html' ? htmlArtifactName(artifact) : artifact.guide.title;
+  const inText = (artifact.type === 'file' && artifact.inline) || artifact.type === 'html';
   const body = (
     <>
-      <span className="ib-art-stage" data-video={artifact.type === 'file' && readInboxAttachmentKind(artifact.attachment.kind) === 'video' ? '' : undefined}>
-        {artifact.type === 'file' ? <FileFace artifact={artifact} near={near} /> : <GuideFace artifact={artifact} />}
+      <span className="ib-art-stage" data-video={artifact.type === 'file' && isInboxTimedKind(artifact.attachment.kind) ? '' : undefined}>
+        {artifact.type === 'file' ? <FileFace artifact={artifact} /> : artifact.type === 'html' ? <HtmlBlockFace source={artifact.source} /> : <GuideFace artifact={artifact} />}
         {changed && <span className="ib-art-chg">{changed.short}</span>}
         {comments > 0 && (
           <span className="ib-art-cmt">
@@ -351,40 +413,42 @@ function Tile({
           </span>
         )}
       </span>
-      <span className="ib-art-cap">
-        {artifact.type === 'file' ? (
-          <FileName name={name} className="ib-art-nm" />
-        ) : (
-          <Tip content={name} cut>
-            <span className="ib-art-nm" dir="auto">
-              {name}
-            </span>
-          </Tip>
-        )}
-        <Tip content={artifactDetail(artifact)} cut>
-          <span className="ib-art-kd">{artifactDetail(artifact)}</span>
-        </Tip>
-        <span className="ib-art-from">
-          {artifact.fromPerson ? (
-            <span className="ib-mk">
-              <Icon name="reply" />
-            </span>
+      <span className="ib-art-cap" onPointerEnter={() => setShowTips(true)}>
+        <TooltipArmed.Provider value={showTips}>
+          {artifact.type === 'file' ? (
+            <FileName name={name} className="ib-art-nm" />
           ) : (
-            <HostMark host={artifact.host} />
+            <Tip content={name} cut>
+              <span className="ib-art-nm" dir="auto">
+                {name}
+              </span>
+            </Tip>
           )}
-          <Tip content={fullTime(artifact.at)}>
-            <span className="ib-art-when">
-              <span className="ib-art-who">{artifact.sender} · </span>
-              {artifact.sentAt}
-              {artifact.type === 'file' && artifact.inline ? ' · in text' : ''}
-            </span>
+          <Tip content={artifactDetail(artifact)} cut>
+            <span className="ib-art-kd">{artifactDetail(artifact)}</span>
           </Tip>
-          {downloads && (
-            <span className="ib-art-dl" aria-hidden="true">
-              <Icon name="download" size={13} />
-            </span>
-          )}
-        </span>
+          <span className="ib-art-from">
+            {artifact.fromPerson ? (
+              <span className="ib-mk">
+                <Icon name="reply" />
+              </span>
+            ) : (
+              <HostMark host={artifact.host} agent={artifact.session} />
+            )}
+            <Tip content={fullTime(artifact.at)}>
+              <span className="ib-art-when">
+                <span className="ib-art-who">{artifact.sender} · </span>
+                {artifact.sentAt}
+                {inText ? ' · in text' : ''}
+              </span>
+            </Tip>
+            {downloads && (
+              <span className="ib-art-dl" aria-hidden="true">
+                <Icon name="download" size={13} />
+              </span>
+            )}
+          </span>
+        </TooltipArmed.Provider>
       </span>
     </>
   );
@@ -401,6 +465,13 @@ function Tile({
         {body}
       </button>
     );
+  } else if (artifact.type === 'html') {
+    // Not a file: the block's own page, big, with its own tools (htmlArtifactOpen.ts).
+    tile = (
+      <button type="button" {...common} onClick={() => onOpenHtml(artifact)} data-artifact-kind="html-block">
+        {body}
+      </button>
+    );
   } else if (downloads) {
     tile = (
       <a {...common} href={source.downloadUrl(artifact.attachment, readableVersion(artifact.attachment))} download={artifact.attachment.name} data-artifact-kind={readInboxAttachmentKind(artifact.attachment.kind)}>
@@ -414,24 +485,38 @@ function Tile({
       </button>
     );
   }
-  return (
-    <li className="ib-art-cell" ref={ref}>
+  if (artifact.type !== 'file') {
+    return (
       <div className="ib-art-w">
         {tile}
-        {/* The tile's ⋯ "Open in" is its sibling (a button in a button is invalid): the next tab stop after the tile. */}
-        {artifact.type === 'file' && openIn === 'apps' && (
-          <OpenInTileMenu
-            attachment={artifact.attachment}
-            version={readableVersion(artifact.attachment)}
-            onOpenAs={onOpenAs && !downloads ? (view) => onOpenAs(artifact, view) : undefined}
-          />
-        )}
+        {threadId && <ArtifactPinButton threadId={threadId} artifactKey={key} name={name} surface="card" />}
       </div>
-    </li>
+    );
+  }
+  return (
+    <TileMenu
+      deferMenu
+      attachment={artifact.attachment}
+      surface={openIn}
+      onOpenAs={onOpenAs && !downloads ? (view) => onOpenAs(artifact, view) : undefined}
+      pin={threadId ? { threadId, key } : undefined}
+      render={(more, status) => (
+        <div className={`ib-art-w${more ? ' ib-art-w-more' : ''}`}>
+          {tile}
+          {threadId && <ArtifactPinButton threadId={threadId} artifactKey={key} name={name} surface="card" />}
+          <ReuseButton file={artifact.attachment} surface="card" />
+          {more}
+          {status}
+        </div>
+      )}
+    />
   );
-}
+});
 
 export interface ArtifactsViewProps {
+  focusTile?: React.Ref<(key: string) => void>;
+  /** The thread, for its pins. Absent (the tour's grid): no pins, no Pinned group. */
+  threadId?: string;
   /** The thread's artifacts in thread order (artifacts.ts), or null while the thread's files load. */
   artifacts: readonly Artifact[] | null;
   /** Annotations waiting for a Send, by file path: a tile's comment count. */
@@ -440,47 +525,133 @@ export interface ArtifactsViewProps {
   openId: string | null;
   onOpen: (artifact: FileArtifact) => void;
   onOpenGuide: (artifact: GuideArtifact) => void;
+  /** An html block's tile. Absent: its thread draws the block big (htmlArtifactOpen.ts). */
+  onOpenHtml?: (artifact: HtmlArtifact) => void;
   /** A tile's ⋯ "Open side by side" / "Open full screen" (absent on a phone or a stacked window). */
   onOpenAs?: (artifact: FileArtifact, view: 'full' | 'side') => void;
-  /** "Back to the thread" (desktop; a phone's header has its own Back). */
-  onBack?: () => void;
   openIn?: OpenInSurface;
-  /** A phone: the header names the view, so the heading here is for a screen reader only. */
+  /** A phone: a tile has no "Open in". */
   phone?: boolean;
 }
 
 /** The grid itself, with its heading ("Artifacts") as the region's name and the focus target when it opens. */
 export const ArtifactsView = forwardRef<HTMLHeadingElement, ArtifactsViewProps>(function ArtifactsView(
-  { artifacts, annotationCounts, openId, onOpen, onOpenGuide, onOpenAs, onBack, openIn, phone = false },
+  { threadId, artifacts, annotationCounts, openId, focusTile, onOpen, onOpenGuide, onOpenHtml, onOpenAs, openIn, phone = false },
   headingRef,
 ) {
-  const ordered = artifacts ? artifactsNewestFirst(artifacts) : [];
+  const openHtml = onOpenHtml ?? ((artifact: HtmlArtifact) => threadId !== undefined && openHtmlArtifact(threadId, artifact.key));
+  // Key artifacts after the pinned ones, archived ones last; trashed and removed ones only in Trash.
+  const marks = useThreadMarks(threadId ?? null);
+  const markOf = (artifact: Artifact) => markOfFile(marks, artifactKey(artifact));
+  const all = useMemo(() => artifacts ? artifactsNewestFirst(artifacts) : [], [artifacts]);
+  const ordered = all.filter((artifact) => !markOf(artifact)?.trashed_at && !markOf(artifact)?.removed_at);
   const count = ordered.length;
-  // The open file's tile stays in sight beside it (a step, a reload with a file open).
+  // The thread's pinned artifacts first, the newest pin first; the rest in the grid's own order.
+  const { pins } = useArtifactPins();
+  const pinnedKeys = threadId ? threadPinnedKeys(pins, threadId) : [];
+  const byKey = new Map(pinnedKeys.length ? ordered.map((artifact) => [artifactKey(artifact), artifact] as const) : []);
+  const pinned = pinnedKeys.map((key) => byKey.get(key)).filter((artifact): artifact is Artifact => !!artifact);
+  const pinnedSet = new Set(pinned);
+  const unpinned = pinned.length > 0 ? ordered.filter((artifact) => !pinnedSet.has(artifact)) : ordered;
+  const keyed = unpinned.filter((artifact) => markOf(artifact)?.key_set && !markOf(artifact)?.archived);
+  const archivedOnes = unpinned.filter((artifact) => markOf(artifact)?.archived);
+  const rest = unpinned.filter((artifact) => !keyed.includes(artifact) && !archivedOnes.includes(artifact));
+  const [archivedOpen, setArchivedOpen] = useState(false);
   const section = useRef<HTMLElement>(null);
-  useEffect(() => {
-    if (openId === null) return;
-    section.current?.querySelector<HTMLElement>('.ib-art-current')?.scrollIntoView?.({ block: 'nearest' });
-  }, [openId, count]);
-  return (
+  const pinsGrid = useRef<ArtifactGridHandle>(null);
+  const restGrid = useRef<ArtifactGridHandle>(null);
+  const focusAt = (index: number) => {
+    if (index < 0 || index >= count) return;
+    if (index < pinned.length) pinsGrid.current?.focus(index);
+    else restGrid.current?.focus(index - pinned.length);
+  };
+  useImperativeHandle(focusTile, () => key => {
+    const pin = pinned.findIndex(item => artifactKey(item) === key);
+    if (pin >= 0) pinsGrid.current?.focus(pin);
+    else restGrid.current?.focus(rest.findIndex(item => artifactKey(item) === key));
+  });
+  const isCurrent = (artifact: Artifact) => openId !== null && artifact.type === 'file' && (artifact.attachment.id === openId || artifact.alsoIds.includes(openId));
+  // Arrow keys between the tiles (approval "inbox-keyboard-keys-2026-11-07", item 1; gridMove.ts), while a tile has
+  // focus: ← → the tile before or after, ↑ ↓ the one above or below, Home End the first or last. Enter opens. From the
+  // heading (where Shift+O lands), ↓ → Home go into the grid at its first tile and End at its last.
+  const HEADING_ID = 'ib-art-h';
+  const fromHeading = (event: KeyboardEvent) => event.key === 'ArrowDown' || event.key === 'ArrowRight' || event.key === 'Home' || event.key === 'End';
+  const tileKey = {
+    when: (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isComposingKey(event) || modalOpen() || !isGridKey(event.key)) return false;
+      const target = keyTarget(event);
+      if (!target || !section.current?.contains(target)) return false;
+      if (target.id === HEADING_ID) return fromHeading(event) && !!section.current.querySelector('[data-artifact-tile]');
+      return target.matches('[data-artifact-tile]');
+    },
+    handle: (event: KeyboardEvent) => {
+      const target = keyTarget(event);
+      if (event.key === 'End') return focusAt(count - 1);
+      if (target?.id === HEADING_ID || event.key === 'Home') return focusAt(0);
+      const cell = target?.closest('li');
+      const pin = !!cell?.closest('.ib-art-pinned');
+      const index = Number(cell?.getAttribute('aria-posinset')) - 1;
+      const offset = pin ? 0 : pinned.length;
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') return focusAt(offset + index + (event.key === 'ArrowRight' ? 1 : -1));
+      const columns = (pin ? pinsGrid : restGrid).current?.columns();
+      if (columns) {
+        const down = event.key === 'ArrowDown';
+        const length = pin ? pinned.length : rest.length;
+        const row = Math.floor(index / columns) + (down ? 1 : -1);
+        if (row >= 0 && row * columns < length) return focusAt(offset + Math.min(length - 1, row * columns + index % columns));
+        // Across different column widths use the nearest horizontal centre.
+        const other = (pin ? restGrid : pinsGrid).current?.columns();
+        if (!other || down !== pin) return;
+        const column = Math.floor((index % columns + 0.5) * other / columns);
+        return focusAt(pin ? pinned.length + Math.min(column, rest.length - 1) : Math.min(pinned.length - 1, Math.floor((pinned.length - 1) / other) * other + column));
+      }
+      // An unwindowed grid (no ResizeObserver) uses the tiles' own boxes.
+      const tiles = [...(section.current?.querySelectorAll<HTMLElement>('[data-artifact-tile]') ?? [])];
+      const from = tiles.indexOf(target as HTMLElement);
+      const to = gridStep(tiles.map((tile) => tile.getBoundingClientRect()), from, event.key as GridKey);
+      const next = to === null ? null : tiles[to];
+      next?.focus({ preventScroll: true });
+      next?.scrollIntoView?.({ block: 'nearest' });
+    },
+  };
+  useShortcutScope({ scope: inboxArtifactsShortcuts, handlers: { move: tileKey, ends: tileKey } });
+  const mini = useGridSize() === 'mini';
+  const tileOf = (artifact: Artifact, defer: boolean) => {
+    const current = isCurrent(artifact);
+    const comments = artifact.type === 'file' ? (annotationCounts.get(artifact.attachment.path) ?? 0) : 0;
+    if (mini) {
+      const file = artifact.type === 'file' ? artifact.attachment : null;
+      const name = artifact.type === 'file' ? artifact.attachment.name : artifact.type === 'html' ? htmlArtifactName(artifact) : artifact.guide.title;
+      return <MiniArtifact id={artifactKey(artifact)} threadId={threadId} name={name} current={current} file={file} defer={defer}
+        label={defer ? name : artifactLabel(artifact, comments)} download={!!file && !opensInWindow(file)} openIn={phone ? undefined : openIn}
+        onOpen={() => artifact.type === 'file' ? onOpen(artifact) : artifact.type === 'guide' ? onOpenGuide(artifact) : openHtml(artifact)}
+        onOpenAs={artifact.type === 'file' && onOpenAs ? view => onOpenAs(artifact, view) : undefined} />;
+    }
+    return (
+      <Tile
+        key={artifactKey(artifact)}
+        artifact={artifact}
+        threadId={threadId}
+        comments={comments}
+        current={current}
+        openIn={phone ? undefined : openIn}
+        onOpen={onOpen}
+        onOpenGuide={onOpenGuide}
+        onOpenHtml={openHtml}
+        onOpenAs={onOpenAs}
+      />
+    );
+  };
+  const grid = (items: Artifact[], pins: boolean) => (
+    <ArtifactGrid ref={pins ? pinsGrid : restGrid} kind={pins ? 'pinned' : 'thread'} items={items} keyOf={artifactKey} render={tileOf}
+      label={plural(items.length, pins ? 'pinned artifact' : 'artifact')} current={openId === null ? -1 : items.findIndex(isCurrent)} />
+  );
+  const content = (
     <section ref={section} className="ib-art" aria-labelledby="ib-art-h" data-artifacts-view="">
-      <div className="ib-art-top">
-        {onBack && (
-          <button type="button" className="ib-art-back" onClick={onBack} data-artifacts-back="">
-            <Icon name="chevL" size={15} />
-            <span>Back to the thread</span>
-          </button>
-        )}
-        <h2 id="ib-art-h" ref={headingRef} className={phone ? 'ib-sr' : 'ib-art-h'} tabIndex={-1}>
-          Artifacts
-        </h2>
-        {artifacts !== null && count > 0 && (
-          <span className="ib-art-sum" data-artifacts-summary="">
-            {count === 1 ? '1 artifact' : `${formatCount(count)} from ${plural(artifactMessageCount(ordered), 'message')}`}
-            {count > 1 ? ' · newest first' : ''}
-          </span>
-        )}
-      </div>
+      {/* For a screen reader and for focus: the view's switch is what the eye reads. */}
+      <h2 id="ib-art-h" ref={headingRef} className="ib-sr" tabIndex={-1}>
+        Artifacts
+      </h2>
       {artifacts === null ? (
         <p className="ib-art-load" aria-busy="true">
           Loading the artifacts…
@@ -493,26 +664,44 @@ export const ArtifactsView = forwardRef<HTMLHeadingElement, ArtifactsViewProps>(
           <b>No artifacts in this thread yet</b>
           <span>Files, images and guided reviews an agent sends, and files you paste into a reply, show here.</span>
         </div>
+      ) : pinned.length === 0 && keyed.length === 0 && archivedOnes.length === 0 ? (
+        grid(ordered, false)
       ) : (
-        <ul className="ib-art-grid" aria-label={plural(count, 'artifact')}>
-          {ordered.map((artifact) => {
-            const current =
-              openId !== null && artifact.type === 'file' && (artifact.attachment.id === openId || artifact.alsoIds.includes(openId));
-            return (
-              <Tile
-                key={artifactKey(artifact)}
-                artifact={artifact}
-                comments={artifact.type === 'file' ? (annotationCounts.get(artifact.attachment.path) ?? 0) : 0}
-                current={current}
-                openIn={phone ? undefined : openIn}
-                onOpen={onOpen}
-                onOpenGuide={onOpenGuide}
-                onOpenAs={onOpenAs}
-              />
-            );
-          })}
-        </ul>
+        <>
+          {pinned.length > 0 && (
+            <div className="ib-art-part" data-artifacts-group="pinned">
+              <h3 className="ib-art-gh" data-look={ARTIFACT_PIN_LOOK}>
+                <Icon name="pin" size={13} />
+                Pinned
+                <span className="ib-art-gh-n">{formatCount(pinned.length)}</span>
+              </h3>
+              {grid(pinned, true)}
+            </div>
+          )}
+          {keyed.length > 0 && (
+            <div className="ib-art-part" data-artifacts-group="key">
+              <h3 className="ib-art-gh">Key artifacts</h3>
+              <ArtifactGrid kind="thread" items={keyed} keyOf={artifactKey} render={tileOf} label={plural(keyed.length, 'key artifact')} current={-1} />
+            </div>
+          )}
+          {rest.length > 0 && (
+            <div className="ib-art-part" data-artifacts-group="rest">
+              <h3 className="ib-art-gh">Everything else</h3>
+              {grid(rest, false)}
+            </div>
+          )}
+          {archivedOnes.length > 0 && (
+            <div className="ib-art-part" data-artifacts-group="archived">
+              <button type="button" className="ib-wall-line" aria-expanded={archivedOpen} onClick={() => setArchivedOpen(!archivedOpen)}>
+                <span>Archived</span>
+                <Icon name={archivedOpen ? 'chevD' : 'chevR'} size={14} />
+              </button>
+              {archivedOpen && <ArtifactGrid kind="thread" items={archivedOnes} keyOf={artifactKey} render={tileOf} label={plural(archivedOnes.length, 'artifact')} current={-1} />}
+            </div>
+          )}
+        </>
       )}
     </section>
   );
+  return <MiniMenus enabled={mini}>{content}</MiniMenus>;
 });

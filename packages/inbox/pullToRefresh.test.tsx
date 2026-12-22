@@ -21,14 +21,13 @@ import { createRoot, type Root } from 'react-dom/client';
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { PHONE_QUERY } from './phone';
 import { PULL_LOST_MS, PULL_READY_PX, dampPull } from './pullRefresh';
+import { SERVER_SCRIPT } from '../../tests/helpers/inbox-dom-server-script';
 
 const hasDom = typeof document !== 'undefined';
 const { InboxApp } = (hasDom ? await import('./App') : {}) as typeof import('./App');
-
-const SERVER_SCRIPT = resolve(import.meta.dir, '../../tests/helpers/inbox-dom-server.ts');
 
 type World = { project: string; news: string[] };
 let child: ReturnType<typeof Bun.spawn> | null = null;
@@ -208,11 +207,11 @@ const notice = (el: HTMLElement) => el.querySelector('[data-inbox-notice]');
 const list = (el: HTMLElement) => el.querySelector<HTMLElement>('.ib-listcol .ib-lbody')!;
 const indicator = (el: HTMLElement) => el.querySelector<HTMLElement>('.ib-listcol [data-pull-indicator]');
 
-/** An agent's message lands while the list is held: the list on screen does not take it, "1 new · Show" says so. */
+/** An agent's message lands while the list is held: the list on screen does not take it, "New from …: “…” · Show" says so. */
 async function heldArrival(el: HTMLElement): Promise<string> {
   const late = await agentSends('A late note from the agent.');
   act(() => pokeStream!());
-  await until(() => notice(el)?.textContent?.includes('1 new') === true, 'the "1 new" notice');
+  await until(() => /^New from .+: “/.test(notice(el)?.textContent ?? ''), 'the "New from …" notice');
   return late;
 }
 

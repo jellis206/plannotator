@@ -13,12 +13,13 @@
  * beside the thread.
  *
  * Send: Mod+Enter from each place focus can be (a choice, a free-text answer,
- * Other, a note, Skip, an action row and its note, the page), a held key sends
- * once, nothing to send does nothing, a menu keeps its keys.
+ * Other, a note, an action row and its note, the page), a held key sends
+ * once, nothing to send does nothing (a card's Skip, which closes it with no
+ * reply), a menu keeps its keys.
  *
  * INBOX_Q_SHOTS names a folder for the video and the legend picture.
  */
-import { expect, test, type BrowserContext, type Locator, type Page } from '@playwright/test';
+import { expect, test, type BrowserContext, type Locator, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { FIXTURE_V1_LOCAL } from '../../packages/core/guide-format-fixtures';
 import { copyFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
@@ -68,7 +69,8 @@ const SPOTS = {
   action: [':::action', 'Spot action: approve the prompt', 'It lands on your phone.', ':::'].join('\n'),
   actionNote: [':::action', 'Spot action note: approve the prompt', 'It lands on your phone.', ':::'].join('\n'),
   page: spotQuestion('question', 'Spot page: which flavour?'),
-  menu: spotQuestion('question', 'Spot menu: which flavour?'),
+  // A second question stays unanswered after the pick, so the open questions button (and Q) stay (approval "reply-bar-pairs").
+  menu: [spotQuestion('question', 'Spot menu: which flavour?'), spotQuestion('question', 'And a topping?')].join('\n\n'),
   link: `${spotQuestion('question', 'Spot link: which flavour?')}\n\nThe menu is at [the flavour page](https://example.com/flavours).`,
   boxopen: spotQuestion('question', 'Spot boxopen: which flavour?'),
   late: spotQuestion('question-text', 'Spot late: what should we call it?'),
@@ -76,7 +78,8 @@ const SPOTS = {
   cant: [spotQuestion('question', 'Spot cant: which flavour?'), '', ':::action', 'Spot cant: open the vault', 'Needs your badge.', ':::'].join('\n'),
   cover: spotQuestion('question', 'Spot cover: which flavour?'),
   coverimg: spotQuestion('question', 'Spot coverimg: which flavour?'),
-  guided: spotQuestion('question', 'Spot guided: which flavour?'),
+  // A second question stays unanswered after the pick, so the open questions button (and Q) stay (approval "reply-bar-pairs").
+  guided: [spotQuestion('question', 'Spot guided: which flavour?'), spotQuestion('question', 'And a topping?')].join('\n\n'),
   click: spotQuestion('question', 'Spot click: which flavour?'),
 };
 /** Files a spot's message carries (the project's own files), and which spot also gets a guided review reply. */
@@ -230,7 +233,12 @@ async function press(...keys: string[]) {
     await page.keyboard.press(key);
     await page.waitForTimeout(110);
     if (!landed) landed = await page.evaluate(() => !!document.activeElement && document.activeElement !== document.body);
-    else expect(await page.evaluate(() => !!document.activeElement && document.activeElement !== document.body && document.activeElement.isConnected), `focus held after ${key} (on ${await focusedText()})`).toBe(true);
+    else {
+      const held = () => page.evaluate(() => !!document.activeElement && document.activeElement !== document.body && document.activeElement.isConnected);
+      // J unmounts the focused head; the next thread's head takes focus two frames after its messages draw (Thread.tsx), which a busy runner can put past the pause.
+      await expect.poll(held, { timeout: 1000 }).toBe(true).catch(() => {});
+      expect(await held(), `focus held after ${key} (on ${await focusedText()})`).toBe(true);
+    }
   }
 }
 
@@ -283,16 +291,21 @@ async function gotoThread(thread: string) {
   await page.waitForTimeout(700);
 }
 
-/** Tab until `target` has focus (bounded, each look short). */
-async function tabTo(target: Locator, max = 40) {
+/**
+ * Tab until `target` has focus, and fail if it never does (bounded, each look short): a walk proves where focus is,
+ * never how many keys it took, so a row's hover buttons or a list's length on the way change nothing. The Tabs pressed.
+ */
+async function tabTo(target: Locator, max = 90): Promise<number> {
   // A target that is not on the page fails at once, not after `max` looks of two seconds each.
   await expect(target, `the Tab target is on the page (url ${page.url()})`).toBeVisible();
   for (let i = 0; i < max; i++) {
     const here = await target.evaluate((el) => el === document.activeElement, undefined, { timeout: 2000 }).catch(() => false);
-    if (here) return;
+    if (here) return i;
     await page.keyboard.press('Tab');
     await page.waitForTimeout(40);
   }
+  await expect(target, `Tab reached the target in ${max} presses (focus is on ${await focusedText()})`).toBeFocused({ timeout: 1000 });
+  return max;
 }
 
 async function shot(name: string) {
@@ -326,7 +339,8 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 800, height: 900 
       await openThread(t.release);
       await expect(button()).toBeVisible();
       await expect(button()).toHaveAttribute('aria-keyshortcuts', 'Q');
-      await expect(button().locator('kbd[data-shortcut-hint="inbox-thread.openItems"]')).toHaveAttribute('data-keycap', 'Q');
+      // Show keys on buttons is off by default: no keycap, and Q still opens the list.
+      await expect(button().locator('kbd[data-shortcut-hint]')).toHaveCount(0);
       await press('q');
       await expect(popup()).toBeVisible();
       await expect(button()).toHaveAttribute('aria-expanded', 'true');
@@ -492,8 +506,8 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 800, height: 900 
       await press('Escape');
       await page.waitForTimeout(500);
 
-      // 9b. A full-screen thread: the Full screen button (keys), then Q.
-      const fullIn = page.locator('[data-full-in]');
+      // 9b. A full-screen thread: the list's edge (Enter on it), then Q.
+      const fullIn = page.locator('.ib-listcol [role="separator"][aria-label="List width"]');
       if (await fullIn.count()) {
         await fullIn.focus();
         await press('Enter');
@@ -506,7 +520,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 800, height: 900 
         await shot('full-screen-thread-popup');
         await press('Escape');
       } else {
-        test.info().annotations.push({ type: 'full-screen thread', description: 'no [data-full-in] button at this width' });
+        test.info().annotations.push({ type: 'full-screen thread', description: 'no list edge at this width' });
       }
     } finally {
       await finish(title);
@@ -543,14 +557,9 @@ test('Mod+Enter sends from every place focus can be', async ({ browser }) => {
 
     // Radio: Tab to the choices, ArrowDown picks the first/next (the keys it takes is counted).
     await openThread(t.radio);
-    let keys = 0;
     const firstRadio = card('Spot radio').getByRole('radio').first();
-    while (!(await firstRadio.evaluate((el) => el === document.activeElement, undefined, { timeout: 2000 }).catch(() => false)) && keys < 40) {
-      await page.keyboard.press('Tab');
-      keys++;
-      await page.waitForTimeout(40);
-    }
-    const tabs = keys;
+    const tabs = await tabTo(firstRadio);
+    let keys = tabs;
     await page.keyboard.press('Space');
     keys++;
     report.push(`keys to pick a choice after opening the thread by keyboard: ${keys} (${tabs} Tab, then Space), and Mod+Enter to send; the radio group takes the arrows for the next choice`);
@@ -590,10 +599,11 @@ test('Mod+Enter sends from every place focus can be', async ({ browser }) => {
     expect(back.outline, 'ring on the sent head when a key lands on it again').toMatch(/solid 2px/);
     await shot('after-shift-j-ring');
 
-    // Free text, typed fast and sent at once.
+    // Free text, typed fast and sent at once. Each walk below Tabs until its control has focus (`tabTo` fails if it
+    // never does), so no key lands anywhere else.
     await openThread(t.text);
     const text = card('Spot text').getByRole('textbox');
-    for (let i = 0; i < 20 && !(await text.evaluate((el) => el === document.activeElement)); i++) await page.keyboard.press('Tab');
+    await tabTo(text);
     await focusOn(text, 'text field');
     await page.keyboard.type('Project Larch', { delay: 0 });
     await sendAndCheck('free-text field (typed, then Mod+Enter at once)', t.text, /Project Larch/);
@@ -601,7 +611,7 @@ test('Mod+Enter sends from every place focus can be', async ({ browser }) => {
     // Other.
     await openThread(t.other);
     const other = card('Spot other').getByRole('textbox', { name: /Other answer/ });
-    for (let i = 0; i < 20 && !(await other.evaluate((el) => el === document.activeElement)); i++) await page.keyboard.press('Tab');
+    await tabTo(other);
     await focusOn(other, 'other field');
     await page.keyboard.type('Pistachio', { delay: 0 });
     await sendAndCheck('Other field', t.other, /Pistachio/);
@@ -609,7 +619,7 @@ test('Mod+Enter sends from every place focus can be', async ({ browser }) => {
     // Note.
     await openThread(t.note);
     const noteRadio = card('Spot note').getByRole('radio').first();
-    for (let i = 0; i < 20 && !(await noteRadio.evaluate((el) => el === document.activeElement)); i++) await page.keyboard.press('Tab');
+    await tabTo(noteRadio);
     await page.keyboard.press('Space');
     await page.getByRole('button', { name: 'Add note' }).focus();
     await page.keyboard.press('Enter');
@@ -618,18 +628,23 @@ test('Mod+Enter sends from every place focus can be', async ({ browser }) => {
     await page.keyboard.type('careful with the freezer', { delay: 0 });
     await sendAndCheck('note field', t.note, /careful with the freezer/);
 
-    // Skip.
+    // Skip: the card's Skip closes the question at once with no reply, so there is nothing left for Mod+Enter to send.
     await openThread(t.skip);
     const skip = card('Spot skip').getByRole('button', { name: 'Skip' });
-    for (let i = 0; i < 20 && !(await skip.evaluate((el) => el === document.activeElement)); i++) await page.keyboard.press('Tab');
+    await tabTo(skip);
     await focusOn(skip, 'skip button');
+    const beforeSkip = sentCount();
     await page.keyboard.press('Enter');
-    await sendAndCheck('Skip control', t.skip, /skipped/);
+    await expect(card('Spot skip')).toHaveAttribute('data-question-status', 'skipped');
+    await page.keyboard.press(`${process.platform === 'darwin' ? 'Meta' : 'Control'}+Enter`);
+    await page.waitForTimeout(700);
+    expect(sentCount(), 'Skip control: no reply posted').toBe(beforeSkip);
+    report.push(`Skip control: closed at once, no reply; focus after: ${await focusedText()}`);
 
     // Action row.
     await openThread(t.action);
     const done = page.locator(`${BODY} [data-action-card]`).first().getByRole('button').first();
-    for (let i = 0; i < 20 && !(await done.evaluate((el) => el === document.activeElement)); i++) await page.keyboard.press('Tab');
+    await tabTo(done);
     await focusOn(done, 'action row control');
     await page.keyboard.press('Space');
     await sendAndCheck('action row', t.action, /"result"|done|Done/);
@@ -637,10 +652,10 @@ test('Mod+Enter sends from every place focus can be', async ({ browser }) => {
     // Action note typed fast (inside its 600 ms save pause).
     await openThread(t.actionNote);
     const doneN = page.locator(`${BODY} [data-action-card]`).first().getByRole('button').first();
-    for (let i = 0; i < 20 && !(await doneN.evaluate((el) => el === document.activeElement)); i++) await page.keyboard.press('Tab');
+    await tabTo(doneN);
     await page.keyboard.press('Space');
     const actionNote = page.locator('[data-action-draft-note]').first();
-    for (let i = 0; i < 20 && !(await actionNote.evaluate((el) => el === document.activeElement)); i++) await page.keyboard.press('Tab');
+    await tabTo(actionNote);
     await focusOn(actionNote, 'action note');
     await page.keyboard.type('done from the lobby', { delay: 0 });
     await sendAndCheck('action note (typed, then Mod+Enter inside the 600 ms pause)', t.actionNote, /done from the lobby/);
@@ -648,7 +663,7 @@ test('Mod+Enter sends from every place focus can be', async ({ browser }) => {
     // The page itself, with a pick made and focus on the thread's body; and a held key sends once.
     await openThread(t.page);
     const pageRadio = card('Spot page').getByRole('radio').first();
-    for (let i = 0; i < 20 && !(await pageRadio.evaluate((el) => el === document.activeElement)); i++) await page.keyboard.press('Tab');
+    await tabTo(pageRadio);
     await page.keyboard.press('Space');
     await page.locator('[data-reply-button]').focus();
     const was = sentCount();

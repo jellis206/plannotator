@@ -1,8 +1,8 @@
 /**
  * A phone's swipe between images (approval "inbox-image-swipe", 2026-10-28),
  * proved against the compiled binary under a temp data dir, on an iPhone 15
- * (WebKit) and a Pixel 7 (Chromium): the zoom on a question's picture choice
- * opens that question's choices only, in choice order (A → B → C → D), with
+ * (WebKit) and a Pixel 7 (Chromium): the thread's file viewer on a question's picture
+ * choice (its zoom opens the lightbox: inbox-question-zoom.spec.ts) holds that question's choices only, in choice order (A → B → C → D), with
  * the caption naming the choice on screen and the pill counting the choices;
  * the set rides the address (a reload keeps it); the image follows the
  * finger with the next one beside it and steps past a third of the width; at
@@ -17,13 +17,14 @@
  * PNGs land in PLANNOTATOR_IMAGE_SWIPE_SHOTS (default .local/proof/image-swipe).
  */
 
-import { chromium, devices, expect, test, webkit, type Browser, type Page } from '@playwright/test';
+import { chromium, devices, expect, test, webkit, type Browser, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { SimAgent, scratchProject } from '../../scripts/inbox-sim';
 import { inboxScratch, removeInboxScratch } from './inbox-scratch';
 import { NO_BROWSER } from '../helpers/no-browser';
+import { openOptionInFileViewer } from './option-viewer';
 import { finger, png } from './phone-touch';
 
 const repo = resolve(__dirname, '../..');
@@ -46,7 +47,7 @@ const QUESTION = [
 async function world() {
   expect(existsSync(binary), `build the binary first: ${binary}`).toBe(true);
   const root = inboxScratch('plannotator-inbox-image-swipe-');
-  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_DATA_DIR: join(root, 'data'), PLANNOTATOR_BROWSER: NO_BROWSER, NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0' };
+  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_RELAY_URL: 'http://127.0.0.1:9', PLANNOTATOR_DATA_DIR: join(root, 'data'), PLANNOTATOR_BROWSER: NO_BROWSER, NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0' };
   const started = spawnSync(binary, ['inbox', '--background'], { env, encoding: 'utf8', timeout: 60_000 });
   expect(started.status, started.stderr).toBe(0);
   const url = started.stdout.trim();
@@ -85,9 +86,8 @@ async function shot(page: Page, name: string) {
 
 async function openChoice(page: Page, url: string, thread: string, letter: string) {
   await page.goto(`${url}#thread=${thread}`);
-  const zoom = page.getByRole('button', { name: `Zoom: Option ${letter}` }).first();
-  await zoom.scrollIntoViewIfNeeded();
-  await zoom.tap();
+  await expect(page.locator('[data-question-zoom]').first()).toBeVisible();
+  await openOptionInFileViewer(page, thread, `Option ${letter}`);
   await expect(pane(page)).toHaveAttribute('data-full-view', '');
   await expect(pane(page).locator('[data-image-zoom-stage]')).toBeVisible();
 }
@@ -124,14 +124,20 @@ for (const phone of [
       const area = (await docArea(page).boundingBox())!;
       const mid = { x: area.x + area.width * 0.75, y: area.y + area.height * 0.4 };
       const bar = pane(page).locator('.ib-imgbar');
-      const composer = pane(page).locator('[data-image-composer]');
+      // Round 3 (#2846): the comment row is laid into the card's own row (`.ib-fcomp-comment` is `display: contents`,
+      // so it has no box): the comment box that stays put is the card, and its field is the row's textarea.
+      const composer = pane(page).locator('[data-fcomp]');
+      const field = pane(page).locator('[data-image-composer] textarea');
       const controlsBefore = [await bar.boundingBox(), await composer.boundingBox()];
+      expect(controlsBefore[0]).not.toBeNull();
+      expect(controlsBefore[1]).not.toBeNull();
       await touch.down(mid.x, mid.y, -area.width * 0.45, 4);
       expect(await picture(page).evaluate(transformOf)).toMatch(/^translateX\(-\d/);
       expect(await docArea(page).evaluate(transformOf)).toBe('');
       expect([await bar.boundingBox(), await composer.boundingBox()]).toEqual(controlsBefore);
       await expect(bar).toBeInViewport();
       await expect(composer).toBeInViewport();
+      await expect(field).toBeInViewport();
       const next = pane(page).locator('.ib-imgpeek[data-image-peek="next"] img');
       await expect(next).toBeVisible();
       expect(await next.getAttribute('src')).toContain('/image');

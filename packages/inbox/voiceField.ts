@@ -2,6 +2,7 @@
  * The textarea as a dictation session sees it. Text goes in as if typed: the browser's own undo takes it back and the
  * host's `onChange` runs, so nothing here knows about drafts.
  */
+import { endTypingRun } from '@plannotator/ui/utils/pasteInsert';
 import type { VoiceField } from './voiceSession';
 
 /** The words, with the spaces this spot needs. */
@@ -18,6 +19,12 @@ export function spaced(before: string | undefined, after: string | undefined, wo
  */
 export function textareaField(textarea: HTMLTextAreaElement, touch: () => boolean): VoiceField {
   return {
+    recoveryKey: () => {
+      const id = (name: string) => textarea.closest(`[data-${name}]`)?.getAttribute(`data-${name}`) ?? '';
+      // Portalled comment fields have no thread ancestor. Use only the route's thread id, never field contents.
+      const thread = id('thread-id') || new URLSearchParams(location.hash.slice(1)).get('thread') || '';
+      return JSON.stringify([thread, id('message-id'), id('question-key'), id('attachment-id'), id('comment-id')]);
+    },
     selection: () => ({ start: textarea.selectionStart, end: textarea.selectionEnd }),
     text: () => textarea.value,
     readOnly: () => textarea.readOnly,
@@ -34,7 +41,12 @@ export function textareaField(textarea: HTMLTextAreaElement, touch: () => boolea
         // One undo step. Focus goes back to wherever the person went meanwhile.
         const elsewhere = document.activeElement;
         textarea.focus({ preventScroll: true });
-        done = document.execCommand('insertText', false, out);
+        // A field that cannot take focus (hidden under a sheet): the browser would type into whatever has it.
+        if (document.activeElement === textarea) {
+          endTypingRun(textarea);
+          done = document.execCommand('insertText', false, out);
+          endTypingRun(textarea);
+        }
         if (elsewhere instanceof HTMLElement && elsewhere !== textarea && elsewhere !== document.body) elsewhere.focus({ preventScroll: true });
       }
       if (!done) {
@@ -49,11 +61,16 @@ export function textareaField(textarea: HTMLTextAreaElement, touch: () => boolea
       const onSelection = () => {
         if (document.activeElement === textarea) onCaret();
       };
+      // On the document, so after React's listener on its root. What this hears can change the session's view and draw
+      // the field at once; before React has heard of the key, that puts the old words back and the key is lost.
+      const onField = (event: Event) => {
+        if (event.target === textarea) onInput();
+      };
       document.addEventListener('selectionchange', onSelection);
-      textarea.addEventListener('input', onInput);
+      document.addEventListener('input', onField);
       return () => {
         document.removeEventListener('selectionchange', onSelection);
-        textarea.removeEventListener('input', onInput);
+        document.removeEventListener('input', onField);
       };
     },
   };

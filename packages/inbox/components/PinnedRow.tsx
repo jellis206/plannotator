@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ContextMenu } from '@base-ui/react/context-menu';
 import { Menu } from '@base-ui/react/menu';
 import type { InboxListRow } from '@plannotator/core/inbox-types';
@@ -6,6 +6,7 @@ import { formatCount } from '../format';
 import { AuthorMark, Icon } from '../icons';
 import { pinnedLabel, pinnedRowName, pinnedState } from '../pins';
 import { rowAgent } from './InboxList';
+import { rowWho } from '../scriptAuthor';
 import { Tip } from './Tip';
 
 /** What a pinned row's menu does. */
@@ -22,8 +23,9 @@ export interface PinnedRowProps {
   last: boolean;
   /** A phone: ⋯ always shown, the menu a sheet from the bottom edge titled by the row's label, no right-click. */
   phone: boolean;
-  onOpen: () => void;
-  onAction: (action: PinnedAction) => void;
+  /** Both stay the same function between draws, so a click redraws only the rows it changes. */
+  onOpen: (row: InboxListRow) => void;
+  onAction: (row: InboxListRow, action: PinnedAction) => void;
 }
 
 /**
@@ -36,9 +38,10 @@ export interface PinnedRowProps {
  * list row would be. ⋯ beside it (the project row's pattern: two buttons side
  * by side) opens Unpin, Move up, Move down and Copy link; a right-click on the
  * row opens the same menu. On a phone ⋯ is always shown, 44 px, and the menu
- * is a bottom sheet titled by the row's label.
+ * is a bottom sheet titled by the row's label, and the row has two lines: the
+ * name in full (up to two lines), then its project and its state in words.
  */
-export function PinnedRow(props: PinnedRowProps) {
+export const PinnedRow = memo(function PinnedRow(props: PinnedRowProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
   const more = useRef<HTMLButtonElement>(null);
@@ -57,7 +60,7 @@ export function PinnedRow(props: PinnedRowProps) {
       onAction={(action) => {
         setMenuOpen(false);
         setContextOpen(false);
-        props.onAction(action);
+        props.onAction(row, action);
       }}
     />
   );
@@ -81,6 +84,17 @@ export function PinnedRow(props: PinnedRowProps) {
         <Icon name="archive" size={13} />
       </span>
     ) : null;
+  // On a phone the state is said in words after the project: the pills and the archive icon as they are, a count as its
+  // words, news as "New" ("Archived" is no word on a row: the owner, 2026-12-16).
+  const phoneState =
+    state.kind === 'stop' || state.kind === 'hold' || state.kind === 'archived' ? (
+      tail
+    ) : state.kind === 'wait' || state.kind === 'new' ? (
+      <span className="ib-pin-st" data-k={state.kind}>
+        {/* One open question has no words of its own in the list (`questionCount`); here it is said. */}
+        {state.words || '1 question'}
+      </span>
+    ) : null;
   const row_ = (children: ReactNode, extra: Record<string, unknown> = {}) => (
     <div className="ib-pinrow" data-pin={row.thread_id} data-menu={menuOpen || contextOpen ? '' : undefined} {...extra}>
       {children}
@@ -92,17 +106,33 @@ export function PinnedRow(props: PinnedRowProps) {
         <button
           type="button"
           className={`ib-pin${row.unread ? ' ib-u' : ''}${state.calm ? ' ib-calm' : ''}${props.on ? ' ib-on' : ''}`}
-          onClick={props.onOpen}
+          onClick={() => props.onOpen(row)}
           aria-label={pinnedRowName(row, project)}
           aria-current={props.on ? 'true' : undefined}
           data-pinned-row={row.thread_id}
           data-state={state.kind}
         >
-          <AuthorMark author={rowAgent(row)} />
-          <span className="ib-name" dir="auto">
-            {label}
-          </span>
-          {tail}
+          <AuthorMark author={rowWho(row, rowAgent(row))} tip={false} />
+          {props.phone ? (
+            // A phone's sheet (approval "inbox-phone-sidebar-sheet"): the name in full on up to two lines, then its project and state.
+            <span className="ib-pin-t">
+              <span className="ib-name" dir="auto">
+                {label}
+              </span>
+              <span className="ib-pin-sub" aria-hidden="true">
+                <bdi className="ib-pin-proj">{project}</bdi>
+                {phoneState && <span className="ib-pin-dot">·</span>}
+                {phoneState}
+              </span>
+            </span>
+          ) : (
+            <>
+              <span className="ib-name" dir="auto">
+                {label}
+              </span>
+              {tail}
+            </>
+          )}
         </button>
       </Tip>
       <Menu.Root open={menuOpen} onOpenChange={setMenuOpen} modal={false}>
@@ -134,7 +164,7 @@ export function PinnedRow(props: PinnedRowProps) {
       </ContextMenu.Portal>
     </ContextMenu.Root>
   );
-}
+});
 
 function PinnedMenuItems({ subject, first, last, onAction }: { subject: string; first: boolean; last: boolean; onAction: (action: PinnedAction) => void }) {
   return (
@@ -143,9 +173,9 @@ function PinnedMenuItems({ subject, first, last, onAction }: { subject: string; 
       <div className="ib-pm-title" dir="auto" aria-hidden="true">
         {subject}
       </div>
-      <Menu.Item className="ib-pmi" label="Unpin" onClick={() => onAction('unpin')} data-pin-action="unpin">
-        <Icon name="pinOff" size={15} />
-        Unpin
+      <Menu.Item className="ib-pmi" label="Unstar" onClick={() => onAction('unpin')} data-pin-action="unpin">
+        <Icon name="star" size={15} className="ib-star-on" />
+        Unstar
       </Menu.Item>
       <Menu.Item className="ib-pmi" label="Move up" disabled={first} onClick={() => onAction('up')} data-pin-action="up">
         <Icon name="arrowUp" size={15} />

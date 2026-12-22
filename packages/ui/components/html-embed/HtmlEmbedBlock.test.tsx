@@ -109,6 +109,7 @@ describe.skipIf(!hasDom)('fences a host draws', () => {
     const frame = frameOf(el)!;
     expect(frame).not.toBeNull();
     expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-forms');
+    expect(frame.hasAttribute('allowfullscreen')).toBe(true);
     expect(frame.getAttribute('loading')).toBe('lazy');
     expect(frame.getAttribute('referrerpolicy')).toBe('no-referrer');
     expect(frame.getAttribute('src')!.startsWith('/api/inbox/embeds/abc#pn=')).toBe(true);
@@ -152,6 +153,21 @@ describe.skipIf(!hasDom)('fences a host draws', () => {
     expect(frameOf(el)).toBeNull();
     expect(el.querySelector('[data-html-embed]')!.getAttribute('data-html-embed-phase')).toBe('failed');
     expect(el.querySelector('[data-html-embed]')!.textContent).toContain('<div id="chart">bars</div>');
+  });
+});
+
+describe.skipIf(!hasDom)('fences inside a question card', () => {
+  // Regressed as: a card about a diagram or a page showed their source as code.
+  test('a diagram and a page draw in the card, each diagram under its own id', async () => {
+    const card = (prompt: string) => [':::question', prompt, '', '```mermaid', 'graph TD', '  A-->B', '```', '', '```html', PAGE, '```', '', '- [ ] Yes', '- [ ] No', ':::'].join('\n');
+    const embeds = servedAt('/api/inbox/embeds/abc');
+    const el = await mount(embeds, `${card('Ship the new queue?')}\n\n${card('Ship the old one?')}\n`);
+    const contexts = [...el.querySelectorAll('[data-question-part="context"]')];
+    expect(contexts).toHaveLength(2);
+    const ids = contexts.map((context) => context.querySelector('[data-diagram-block="mermaid"]')?.getAttribute('data-block-id'));
+    expect(ids.every(Boolean)).toBe(true);
+    expect(new Set(ids).size).toBe(2);
+    expect(contexts.every((context) => context.querySelector('[data-html-embed] iframe'))).toBe(true);
   });
 });
 

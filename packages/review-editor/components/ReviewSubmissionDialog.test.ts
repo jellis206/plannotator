@@ -181,6 +181,15 @@ describe('Call Flow platform comments', () => {
     expect(submission.targets[0].fileComments[0].body).toContain('src/events.ts:L22');
   });
 
+  test('an old-side line outside the diff says its side and has no link: the link opens the head, where that number is another line', () => {
+    const opened = (side: 'old' | 'new'): CodeAnnotation => ({ id: side, type: 'comment', scope: 'line', filePath: 'src/order.ts', lineStart: 20, lineEnd: 20, side, text: 'Why?', outsideDiff: true, anchorText: 'const x = 1;', createdAt: 1 });
+    const body = (side: 'old' | 'new') =>
+      buildReviewSubmission([opened(side)], [], 'https://github.com/acme/widgets/pull/42', new Set(['src/order.ts']), { number: 42, title: 'T', repo: 'acme/widgets' }, undefined, 'github', () => 'https://head.example/#L20').targets[0].fileScopedBody;
+    expect(body('old')).toContain('L20, old side');
+    expect(body('old')).not.toContain('https://head.example');
+    expect(body('new')).toContain('https://head.example/#L20');
+  });
+
   test('posts out-of-hunk Call Flow feedback in the review body, not as a fake inline comment', () => {
     const annotation: CodeAnnotation = {
       id: 'flow-outside',
@@ -261,8 +270,8 @@ describe('file-scoped comments on GitHub (#1599)', () => {
   ];
   const paths = new Set(['src/a.ts', 'src/b.ts']);
 
-  test('GitHub posts each file comment as a file-level thread and leaves it out of the body', () => {
-    const [target] = buildReviewSubmission(annotations, [], PR_URL, paths, meta, undefined, 'github').targets;
+  test.each(['github', 'gitlab'] as const)('%s posts each file comment as a file-level thread and leaves it out of the body', (platform) => {
+    const [target] = buildReviewSubmission(annotations, [], PR_URL, paths, meta, undefined, platform).targets;
     expect(target.fileLevelComments).toEqual([
       { path: 'src/a.ts', body: 'Split this file.' },
       { path: 'src/a.ts', body: 'Wrong directory.' },
@@ -275,8 +284,8 @@ describe('file-scoped comments on GitHub (#1599)', () => {
     expect(target.fileComments).toHaveLength(0);
   });
 
-  test('GitLab and an unknown platform keep folding file comments into the body', () => {
-    for (const platform of ['gitlab', undefined] as const) {
+  test('Bitbucket and an unknown platform keep folding file comments into the body', () => {
+    for (const platform of ['bitbucket', undefined] as const) {
       const [target] = buildReviewSubmission(annotations, [], PR_URL, paths, meta, undefined, platform).targets;
       expect(target.fileLevelComments).toEqual([]);
       expect(target.fileScopedBody).toContain('**src/a.ts:** Split this file.');
@@ -349,4 +358,42 @@ describe('comments made in a Markdown preview', () => {
       expect(target.fileScopedBody).toContain('Link the installer page.');
     });
   }
+});
+
+// #2588: an outside tool's context notes are words for the reviewer, never
+// comments posted under the reviewer's name. What regresses: Post Comments
+// sends them inline, as file threads, in the body, or counts them.
+describe('context notes are never posted', () => {
+  const PR_URL = 'https://github.com/acme/widgets/pull/42';
+  const meta = { number: 42, title: 'Retries', repo: 'acme/widgets' };
+  const base = { type: 'comment' as const, side: 'new' as const, createdAt: 1, prUrl: PR_URL };
+  const note = { source: 'why', role: 'context' as const };
+  const annotations: CodeAnnotation[] = [
+    { ...base, ...note, id: 'n1', scope: 'line', filePath: 'src/a.ts', lineStart: 3, lineEnd: 4, text: 'Retries moved here.' },
+    { ...base, ...note, id: 'n2', scope: 'file', filePath: 'src/b.ts', lineStart: 0, lineEnd: 0, text: 'Split from a.ts.' },
+    { ...base, ...note, id: 'n3', scope: 'line', filePath: 'src/a.ts', lineStart: 9, lineEnd: 9, text: 'Old wording.', outdated: true },
+    { ...base, id: 'mine', scope: 'line', filePath: 'src/a.ts', lineStart: 3, lineEnd: 3, text: 'Cap the retries.' },
+  ];
+  const paths = new Set(['src/a.ts', 'src/b.ts']);
+
+  test.each(['github', 'gitlab', 'bitbucket'] as const)('%s gets only the reviewer\'s comment', (platform) => {
+    const plan = buildReviewSubmission(annotations, [], PR_URL, paths, meta, undefined, platform);
+    expect(plan.targets).toHaveLength(1);
+    const [target] = plan.targets;
+    const posted = JSON.stringify([target.fileComments, target.fileLevelComments, target.fileScopedBody]);
+    expect(posted).toContain('Cap the retries.');
+    for (const words of ['Retries moved here.', 'Split from a.ts.', 'Old wording.']) expect(posted).not.toContain(words);
+    expect(target.annotationCount).toBe(1);
+    expect(target.fileCount).toBe(1);
+  });
+
+  test('a review of context notes alone posts nothing', () => {
+    const plan = buildReviewSubmission(annotations.filter((a) => a.role === 'context'), [], PR_URL, paths, meta, undefined, 'github');
+    expect(plan).toEqual({ targets: [], orphans: [] });
+  });
+
+  test('a full-stack context note is not offered as an orphan to copy', () => {
+    const plan = buildReviewSubmission([{ ...annotations[0], diffScope: 'full-stack' }], [], PR_URL, paths, meta, undefined, 'github');
+    expect(plan.orphans).toEqual([]);
+  });
 });

@@ -20,7 +20,8 @@
  * .local/proof/reask/ (or PLANNOTATOR_E2E_PROOF_DIR/reask).
  */
 
-import { devices, expect, test, webkit, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { devices, expect, test, webkit, type Browser, type BrowserContext, type Page } from './inbox-test';
+import { openEveryMessage } from './open-every-message';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -180,7 +181,7 @@ test.beforeAll(async ({ browser }: { browser: Browser }) => {
   mkdirSync(proofDir, { recursive: true });
   const root = inboxScratch('plannotator-inbox-reask-e2e-');
   const dataDir = join(root, 'data');
-  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER };
+  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_RELAY_URL: 'http://127.0.0.1:9', PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER };
   const started = spawnSync(binary, ['inbox', '--background'], { env, encoding: 'utf8', timeout: 60_000 });
   expect(started.status, started.stderr).toBe(0);
   const url = started.stdout.trim();
@@ -279,13 +280,13 @@ test('Re-ask: the note waits Queued with Send now, the row is Sent, the agent ge
     },
     { wakes: true },
   );
-  await expect(pane.getByText('Here are the two that still need you.', { exact: false })).toBeVisible();
+  // In the message itself: the tick rail's hidden description of the person's message repeats these words.
+  await expect(pane.locator('[data-message-article]').getByText('Here are the two that still need you.', { exact: false })).toBeVisible();
   await expect.poll(() => sectionOf(world.threadId)).toBe('waiting');
   await expectNoReask(page);
   await shot(page, '3-reasked-1440', ['light']);
   // Every message open (a thread opened before them folds the older ones).
-  const expand = page.getByRole('button', { name: /Expand all/ });
-  if ((await expand.count()) > 0) await expand.click();
+  await openEveryMessage(pane);
   await pane.locator('.ib-pbody').evaluate((el) => el.scrollTo({ top: 0 }));
   await expect(pane.locator('[data-replaced-tag]').filter({ hasText: 'Replaced' })).toHaveCount(2);
   await expect(pane.locator('[data-replaced-tag]').filter({ hasText: 'No longer applies' })).toHaveCount(1);

@@ -10,7 +10,8 @@
  * a claim whose answer was lost not sent again with its key (review of #2598, finding 2), or an answer from the Inbox
  * sent again; the offer opening once the settings say the Board is on (another window turned it on, finding 6); a
  * failed save leaving the row up (App's own `turnOnFromReveal`, revealTurnOn.ts, not a copy of it: finding 3).
- * The Checklist's dialog (steps/ChecklistIntro.tsx): its two buttons and Escape doing anything but their one thing.
+ * Idle (idleClock.ts): the page going idle with a thread kept open beside the list not being the Board's moment, or
+ * being it with a blocker present.
  *
  * DOM-gated: runs under DOM_TESTS=1 (happy-dom), from tests/dom-test-list.txt.
  */
@@ -22,7 +23,6 @@ import type { InboxListRow } from '@plannotator/core/inbox-types';
 const hasDom = typeof document !== 'undefined';
 const reveal = (hasDom ? await import('./reveal') : {}) as typeof import('./reveal');
 const { BoardIntro } = (hasDom ? await import('./board/BoardIntro') : {}) as typeof import('./board/BoardIntro');
-const { ChecklistIntro } = (hasDom ? await import('./steps/ChecklistIntro') : {}) as typeof import('./steps/ChecklistIntro');
 const { inboxApi } = (hasDom ? await import('./api') : {}) as typeof import('./api');
 const { turnOnFromReveal } = (hasDom ? await import('./revealTurnOn') : {}) as typeof import('./revealTurnOn');
 const { withCapabilities } = (hasDom ? await import('./capabilities') : {}) as typeof import('./capabilities');
@@ -108,11 +108,12 @@ const claims = () => posts.filter((p) => p.path.endsWith('/api/inbox/reveal'));
 const switchSaves = () => posts.filter((p) => p.path.endsWith('/api/inbox/settings'));
 const dialog = () => document.querySelector<HTMLDialogElement>('dialog[data-dialog="board-intro"]');
 
-function row(id: string): InboxListRow {
+/** A row; `project` 2 puts it in a second project (the Board's need: two projects or more). */
+function row(id: string, project: 1 | 2 = 1): InboxListRow {
   const at = new Date(Date.now() - 60_000).toISOString();
   return {
     thread_id: id,
-    project_id: 'prj_1',
+    project_id: `prj_${project}`,
     subject: `Subject ${id}`,
     author: { kind: 'agent', host: 'claude-code', session: 'ses_a', name: null },
     created_at: at,
@@ -123,7 +124,7 @@ function row(id: string): InboxListRow {
     resolved_at: null,
     questions: { open: 0, picked: 0, stopped: false, holds_up: [], prompt: null },
     waiting_on_person: false,
-    project: { id: 'prj_1', name: 'billing' },
+    project: project === 1 ? { id: 'prj_1', name: 'billing' } : { id: 'prj_2', name: 'docs' },
     thread_name: `name-${id}`,
     section: 'sent',
     unread: false,
@@ -136,7 +137,7 @@ function row(id: string): InboxListRow {
   };
 }
 
-const ROWS = ['msg_a', 'msg_b', 'msg_c', 'msg_d', 'msg_e'].map(row);
+const ROWS = ['msg_a', 'msg_b', 'msg_c', 'msg_d', 'msg_e'].map((id, i) => row(id, i === 4 ? 2 : 1));
 
 interface State {
   due: boolean;
@@ -147,6 +148,8 @@ interface State {
   clear: boolean;
   held: boolean;
   firstRun: boolean;
+  /** The page is idle (App: idleClock.ts). */
+  idle?: boolean;
 }
 
 const BASE: State = { due: true, blocked: false, rows: ROWS, toast: false, thread: null, clear: true, held: false, firstRun: false };
@@ -176,6 +179,7 @@ function Harness({ state }: { state: State }) {
     clear: state.clear,
     place: state.thread ?? '',
     heldBack: () => state.held,
+    idle: state.idle === true,
     on,
     onBoardOn: () => setSettings((current) => (current ? { ...current, board: { on: true } } : current)),
   });
@@ -222,6 +226,9 @@ function mount(state: State) {
 
 /** The calm moment: the page past its age, msg_a opened and read, then back to the list. `state` applies a blocker. */
 async function leave(state: Partial<State> = {}, options: { early?: boolean; young?: boolean; to?: string } = {}) {
+  // Too young or read too briefly by far: a busy lane's late timers never carry the page or the visit past the limit.
+  if (options.young) reveal.REVEAL_TIMES.pageAgeMs = 30_000;
+  if (options.early) reveal.REVEAL_TIMES.readMs = 30_000;
   const set = mount({ ...BASE, ...state });
   if (!options.young) await wait(TIMES.pageAgeMs + 20);
   set({ thread: 'msg_a' });
@@ -325,6 +332,8 @@ describe.skipIf(!hasDom)('the calm moment', () => {
       root.render(<BoardIntro mcpCommand={null} phone={false} onClose={() => {}} />);
     });
     expect(dialog()!.querySelector('[data-board-intro-copy]')).not.toBeNull();
+    // It copies the Board's prompt, not the sidebar's: it keeps its own name (the sidebar's reads "Connect agent").
+    expect(dialog()!.querySelector('[data-board-intro-copy]')!.textContent).toBe('Copy prompt');
     expect(dialog()!.querySelector('.ib-bi-q')).not.toBeNull();
     expect(dialog()!.querySelector('[data-board-intro-on]')).toBeNull();
   });
@@ -343,6 +352,8 @@ describe.skipIf(!hasDom)('the calm moment', () => {
     ['the thread was open under the read time', {}, { early: true }],
     ['the page is younger than its age', {}, { young: true }],
     ['under five rows', { rows: ROWS.slice(0, 4) }],
+    // Approval "inbox-one-time-dialogs": five threads in flight in two projects or more.
+    ['five rows in one project', { rows: ['msg_a', 'msg_b', 'msg_c', 'msg_d', 'msg_e'].map((id) => row(id)) }],
     ['the first-run screen', { firstRun: true }],
     ['the tour, an update or another one-time dialog this load', { blocked: true }],
     ['a toast is up', { toast: true }],
@@ -359,6 +370,21 @@ describe.skipIf(!hasDom)('the calm moment', () => {
       expect(boardOn).toBe(false);
     });
   }
+
+  test('the list changing during the settling wait starts the wait again: no claim until it holds still', async () => {
+    const set = mount({ ...BASE });
+    await wait(TIMES.pageAgeMs + 20);
+    set({ thread: 'msg_a' });
+    await wait(TIMES.readMs + 20);
+    set({ thread: null });
+    // News keeps landing (a row turns unseen and back) faster than the wait: never settled.
+    for (let i = 0; i < 8; i++) {
+      await wait(15);
+      set({ rows: ROWS.map((r, j) => (j === 1 ? { ...r, unseen: i % 2 === 0 ? 1 : 0 } : r)) });
+    }
+    expect(claims()).toHaveLength(0);
+    await until(() => claims().length === 1);
+  });
 
   test('a claim the Inbox refuses (no longer next): nothing drawn, the Board left as it was', async () => {
     grants = false;
@@ -383,16 +409,23 @@ describe.skipIf(!hasDom)('the calm moment', () => {
 describe('the load latch (App: revealArmed)', () => {
   test('only reveal.next is armed; Snooze only while it is next', async () => {
     const { revealArmed } = await import('./reveal');
-    expect(revealArmed({ reveal: { next: 'board' }, snooze_intro: { due: true } })).toEqual({ next: 'board', snoozeDue: false });
-    expect(revealArmed({ reveal: { next: 'snooze' }, snooze_intro: { due: true } })).toEqual({ next: 'snooze', snoozeDue: true });
-    expect(revealArmed({ reveal: { next: null }, snooze_intro: { due: true } })).toEqual({ next: null, snoozeDue: false });
+    expect(revealArmed({ reveal: { next: 'board' }, snooze_intro: { due: true } })).toEqual({ next: 'board', snoozeDue: false, ahead: [], aside: [] });
+    expect(revealArmed({ reveal: { next: 'snooze' }, snooze_intro: { due: true } })).toEqual({ next: 'snooze', snoozeDue: true, ahead: [], aside: [] });
+    expect(revealArmed({ reveal: { next: null }, snooze_intro: { due: true } })).toEqual({ next: null, snoozeDue: false, ahead: [], aside: [] });
+  });
+
+  test('an ahead offer (List view) is latched beside next, so it can go at its own moment (approval "inbox-one-time-dialogs")', async () => {
+    const { revealArmed } = await import('./reveal');
+    const armed = revealArmed({ reveal: { next: 'board', ahead: ['view_choice'] }, snooze_intro: { due: false } });
+    expect(armed.next).toBe('board');
+    expect(armed.ahead).toEqual(['view_choice']);
   });
 
   test('an older Inbox (no reveal in settings): its Snooze rule alone, never the Board', async () => {
     const { revealArmed } = await import('./reveal');
-    expect(revealArmed({ snooze_intro: { due: true } })).toEqual({ next: 'snooze', snoozeDue: true });
-    expect(revealArmed({ snooze_intro: { due: false } })).toEqual({ next: null, snoozeDue: false });
-    expect(revealArmed({})).toEqual({ next: null, snoozeDue: false });
+    expect(revealArmed({ snooze_intro: { due: true } })).toEqual({ next: 'snooze', snoozeDue: true, ahead: [], aside: [] });
+    expect(revealArmed({ snooze_intro: { due: false } })).toEqual({ next: null, snoozeDue: false, ahead: [], aside: [] });
+    expect(revealArmed({})).toEqual({ next: null, snoozeDue: false, ahead: [], aside: [] });
   });
 });
 
@@ -435,34 +468,77 @@ describe.skipIf(!hasDom)('every way out but Turn it on is Not now: final, and th
   });
 });
 
-describe.skipIf(!hasDom)('the Checklist dialog (ChecklistIntro): an offer', () => {
-  const checklist = () => document.querySelector<HTMLDialogElement>('dialog[data-dialog="checklist-intro"]');
-  function render() {
-    const calls: string[] = [];
+describe.skipIf(!hasDom)('the page idle, with a thread kept open beside the list', () => {
+  test('the Board: idle is its moment; never with a blocker present (under five rows, something open)', async () => {
+    const set = mount({ ...BASE, thread: 'msg_a' });
+    await wait(TIMES.pageAgeMs + 20);
+    set({ thread: 'msg_b' });
+    await wait(TIMES.settledMs + 120);
+    expect(claims()).toHaveLength(0);
+    set({ idle: true });
+    await until(() => dialog() !== null);
+    expect(claims()).toHaveLength(1);
+    for (const blocker of [{ rows: ROWS.slice(0, 4) }, { held: true }]) {
+      act(() => root?.unmount());
+      host?.remove();
+      posts = [];
+      stamped = false;
+      const again = mount({ ...BASE, ...blocker, thread: 'msg_a' });
+      await wait(TIMES.pageAgeMs + 20);
+      again({ idle: true });
+      await wait(TIMES.settledMs + 200);
+      expect(claims()).toHaveLength(0);
+    }
+  });
+});
+
+/**
+ * The star ask's card (approval "star-ask") in the same load as the line's reveals, as App wires them: App's
+ * `revealBlocked` reads `oneTimeDialogShownThisLoad()`, so once the star card is up, Snooze, the Board and the
+ * other offers hold back for the rest of the load (the star ask stamps nothing of the line, so this is the only thing that
+ * keeps two one-time dialogs off one load).
+ */
+function StarThenBoard({ state }: { state: State }) {
+  const common = { listLoaded: true, firstRun: false, rows: state.rows, toast: false, thread: state.thread, clear: true, place: state.thread ?? '', heldBack: () => false };
+  const star = reveal.useStarReveal({ ...common, due: true, blocked: false });
+  const board = reveal.useBoardReveal({ ...common, due: true, blocked: reveal.oneTimeDialogShownThisLoad(), on: false, onBoardOn: () => {} });
+  return (
+    <>
+      {star.stage === 'open' && <div data-star-card="" />}
+      {board.stage === 'open' && <div data-board-offer="" />}
+    </>
+  );
+}
+
+describe.skipIf(!hasDom)('the star card holds the line’s reveals back for the load', () => {
+  test('once the star card opens, the Board reveal never claims on this load, even at its own moment', async () => {
+    expect(reveal.oneTimeDialogShownThisLoad()).toBe(false);
+    // Too few rows for the Board's moment: the first calm moment is the star ask's alone.
+    let state: State = { ...BASE, rows: ROWS.slice(0, 2) };
     host = document.createElement('div');
-    host.className = 'pn-inbox';
     document.body.appendChild(host);
     act(() => {
       root = createRoot(host!);
-      root.render(<ChecklistIntro phone={false} onClose={() => calls.push('close')} onTurnOn={() => calls.push('on')} />);
+      root.render(<StarThenBoard state={state} />);
     });
-    return calls;
-  }
-
-  test('Turn it on (the primary) is the only way on; Not now, Escape and a click outside close', () => {
-    const calls = render();
-    const on = checklist()!.querySelector<HTMLButtonElement>('[data-checklist-intro-on]')!;
-    expect(on.textContent).toBe('Turn it on');
-    expect(on.className).toContain('ib-pri');
-    expect(checklist()!.querySelector('[data-checklist-intro-settings]')).toBeNull();
-    const not = checklist()!.querySelector<HTMLButtonElement>('[data-checklist-intro-close]')!;
-    expect(not.textContent).toBe('Not now');
-    expect(not.className).toContain('ib-ghost');
-    act(() => not.click());
-    act(() => checklist()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
-    act(() => checklist()!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
-    expect(calls).toEqual(['close', 'close', 'close']);
-    act(() => on.click());
-    expect(calls).toEqual(['close', 'close', 'close', 'on']);
+    const set = (next: Partial<State>) => {
+      state = { ...state, ...next };
+      act(() => root!.render(<StarThenBoard state={state} />));
+    };
+    await wait(TIMES.pageAgeMs + 20);
+    set({ thread: 'msg_a' });
+    await wait(TIMES.readMs + 20);
+    set({ thread: null });
+    await until(() => document.querySelector('[data-star-card]') !== null);
+    expect(claims().map((c) => (c.body as { id: string }).id)).toEqual(['star']);
+    expect(reveal.oneTimeDialogShownThisLoad()).toBe(true);
+    // Later in the load the Board's moment comes (five rows in two projects, a thread read and left): no claim.
+    set({ rows: ROWS });
+    set({ thread: 'msg_b' });
+    await wait(TIMES.readMs + 20);
+    set({ thread: null });
+    await wait(TIMES.settledMs + 200);
+    expect(claims().map((c) => (c.body as { id: string }).id)).toEqual(['star']);
+    expect(document.querySelector('[data-board-offer]')).toBeNull();
   });
 });

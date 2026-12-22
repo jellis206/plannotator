@@ -47,6 +47,12 @@ export const TooltipProvider: React.FC<TooltipProviderProps> = ({
   );
 };
 
+/**
+ * True under a host where Escape belongs to the page: every Tooltip below acts as if it had `escapePassesThrough`,
+ * including those in shared rows a host does not draw itself. Unset: as before.
+ */
+export const TooltipEscapePassesThrough = React.createContext(false);
+
 interface TooltipProps {
   content: React.ReactNode;
   children: React.ReactElement;
@@ -88,7 +94,22 @@ interface TooltipProps {
   forceOpen?: boolean;
 }
 
-export const Tooltip: React.FC<TooltipProps> = ({
+/**
+ * Opt-in, for a host that draws many tooltips far from view (the Inbox's long threads, where every open message's
+ * tooltips cost about 120 Base UI hooks each): false draws each Tooltip below as its bare trigger, with no tooltip
+ * machinery, until the host sets it true again (when the trigger comes near the view or is reached). The trigger
+ * element is the same either way, so layout, text and accessible names do not change; arming mounts a new copy of it.
+ * A `forceOpen` tooltip is always drawn. Unset (true): as before.
+ */
+export const TooltipArmed = React.createContext(true);
+
+export const Tooltip: React.FC<TooltipProps> = (props) => {
+  const armed = React.useContext(TooltipArmed);
+  if (!armed && !props.forceOpen) return props.children;
+  return <ArmedTooltip {...props} />;
+};
+
+const ArmedTooltip: React.FC<TooltipProps> = ({
   content,
   children,
   side = 'top',
@@ -98,10 +119,12 @@ export const Tooltip: React.FC<TooltipProps> = ({
   wide = false,
   shouldOpen,
   container,
-  escapePassesThrough = false,
+  escapePassesThrough: passesThroughProp = false,
   forceOpen,
 }) => {
   const provider = React.useContext(TooltipProviderContext);
+  const passesThroughHere = React.useContext(TooltipEscapePassesThrough);
+  const escapePassesThrough = passesThroughProp || passesThroughHere;
   const disableHoverablePopup = provider?.disableHoverablePopup ?? false;
   // Under a provider, an unset delay takes the provider's; alone, the shared default.
   const triggerDelay = delayDuration ?? (provider ? undefined : TOOLTIP_DELAY_MS);
@@ -132,7 +155,7 @@ export const Tooltip: React.FC<TooltipProps> = ({
       }
     >
       <BaseTooltip.Trigger render={children} delay={triggerDelay} />
-      <BaseTooltip.Portal container={container ?? undefined}>
+      <BaseTooltip.Portal container={container ?? undefined} data-pn-portal="">
         {/* Above the annotation toolbar (z-[100]), so a tooltip that flips toward it is never tucked under it. */}
         <BaseTooltip.Positioner side={side} align={align} sideOffset={sideOffset} className="isolate z-[110]">
           {/* A borderless float (owner's design-system ruling q4): the shadow (--float-shadow, theme.css) separates
@@ -140,7 +163,7 @@ export const Tooltip: React.FC<TooltipProps> = ({
               drop shadows and paint borders in the system colour, still draw its edge. */}
           <BaseTooltip.Popup
             data-pn-tooltip=""
-            className={`z-[110] px-2 py-1 text-xs bg-popover text-popover-foreground border border-transparent rounded shadow-[var(--float-shadow)] origin-[var(--transform-origin)] transition-[opacity,scale] duration-150 ease-out data-[starting-style]:opacity-0 data-[starting-style]:scale-95 data-[ending-style]:opacity-0 data-[ending-style]:scale-95 ${
+            className={`z-[110] px-2 py-1 text-xs bg-popover text-popover-foreground border border-transparent rounded shadow-[var(--float-shadow)] origin-[var(--transform-origin)] transition-[opacity,scale] duration-150 ease-out data-[starting-style]:opacity-0 data-[starting-style]:scale-95 data-[ending-style]:opacity-0 data-[ending-style]:scale-95 data-[instant]:transition-none ${
               wide
                 ? 'max-w-[min(260px,calc(100vw-1rem))] leading-snug whitespace-normal [overflow-wrap:anywhere]'
                 : 'whitespace-nowrap'

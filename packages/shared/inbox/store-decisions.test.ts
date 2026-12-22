@@ -63,6 +63,41 @@ describe("openDecisions", () => {
     expect(decisions.at(-1)!.message.excerpt).toBe("Plain.");
   });
 
+  test("asked for some threads: theirs whole, as the full read lists them, and every thread's count", () => {
+    const { store, project } = open();
+    const [a, b, c] = AGENTS;
+    const t1 = store.sendMessage({ project_id: project.id, author: a!, body: `${block("A: one?")}\n\n${block("A: two?")}` }).message;
+    const t2 = store.sendMessage({ project_id: project.id, author: b!, body: block("B: ship?", ["Stopped: waits on this."]) }).message;
+    const t3 = store.sendMessage({ project_id: project.id, author: c!, body: `${block("C: one?")}\n\n${block("C: two?")}\n\n${block("C: three?")}` }).message;
+    // One answered and sent: it waits no more, in the count too.
+    const [first] = store.questionsOf(t3.id);
+    store.savePicks(t3.id, [{ key: first!.key, revision: first!.revision, answer: yes(first!) }]);
+    store.sendReply(t3.id, { idempotency_key: "counts-r1", questions: [{ key: first!.key, revision: 1 }] });
+    const whole = store.openDecisions();
+    const counts = new Map<string, number>();
+    const only = store.openDecisions({ only: new Set([t2.id, t3.id]), counts });
+    expect(only).toEqual(whole.filter((d) => d.thread.id === t2.id || d.thread.id === t3.id));
+    const perThread = new Map<string, number>();
+    for (const d of whole) perThread.set(d.thread.id, (perThread.get(d.thread.id) ?? 0) + 1);
+    expect([...counts].sort()).toEqual([...perThread].sort());
+    expect(counts.get(t1.id)).toBe(2);
+    // Nothing asked: counts only.
+    expect(store.openDecisions({ only: new Set(), counts: new Map() })).toEqual([]);
+  });
+
+  test("bare (Decide's queue index): the same decisions in the same order, without excerpts or pictures", () => {
+    const { store, project } = open();
+    const [a, b, c] = AGENTS;
+    store.sendMessage({ project_id: project.id, author: a!, body: `Some prose before.\n\n${block("A: one?")}\n\n${block("A: two?")}` });
+    store.sendMessage({ project_id: project.id, author: b!, body: block("B: ship?", ["Stopped: waits on this."]) });
+    store.sendMessage({ project_id: project.id, author: c!, body: `More prose.\n\n${block("C: one?")}` });
+    const whole = store.openDecisions();
+    const bare = store.openDecisions({ bare: true });
+    expect(whole.some((d) => d.message.excerpt)).toBe(true);
+    const strip = (d: (typeof whole)[number]) => ({ ...d, message: { ...d.message, excerpt: null }, pictures: { inline: [], attachments: [] } });
+    expect(bare).toEqual(whole.map(strip));
+  });
+
   test("keeps a pick until it is sent; drops sent, replaced, set-aside, archived and re-asked questions", () => {
     const { store, project } = open();
     const [a, b] = AGENTS;
@@ -152,6 +187,14 @@ describe("openDecisions", () => {
     expect(store.questionsOf(m.id)[0]!.state).toBe("picked");
   });
 
+  test("a staged action still needs Send, even after Decide reloads", () => {
+    const { store, project } = open();
+    const m = store.sendMessage({ project_id: project.id, author: AGENTS[0]!, body: block("Approve the deploy", [], "action") }).message;
+    const key = store.questionsOf(m.id)[0]!.key;
+    store.markAction(m.id, key, { outcome: "done", staged: true });
+    expect(store.openDecisions().map(d => d.id)).toEqual([`${m.id}/${key}`]);
+  });
+
   test("lists action items, and the message's files as references", () => {
     const { store, project } = open();
     const m = store.sendMessage({ project_id: project.id, author: AGENTS[0]!, body: `Before.\n\n${block("Approve the 2FA prompt", ["Where: https://example.com"], "action")}` }).message;
@@ -164,8 +207,42 @@ describe("openDecisions", () => {
     expect(store.openDecisions()).toEqual([]);
   });
 
+  test("a question's card shows only its own pictures: another question's picture choices are left out", () => {
+    const { store, project } = open();
+    const image = (ref: string, n: number) => ({ id: `att_${"0".repeat(25)}${n}`, path: `/work/billing/${ref}`, named_path: null, name: ref, kind: "image" as const, sent_sha256: "a".repeat(64), size: 1, sent_mtime: "2026-11-01T00:00:00.000Z", ref });
+    const body = [
+      "Marker styles. ![Today](today.png)",
+      "",
+      ":::question",
+      "Which marker?",
+      "",
+      "- [ ] A · Mark — ![Mark](mark.png) a mark",
+      "- [ ] B · Dot — ![Dot](dot.png) a dot",
+      ":::",
+      "",
+      ":::question",
+      "Which variant?",
+      "",
+      "- [ ] A · Strip — ![Strip](strip.png) the strip",
+      "- [ ] B · Mark again — ![Mark](mark.png) the mark, shared",
+      "- [ ] C · Bar — ![Bar](bar.png) a bar",
+      ":::",
+    ].join("\n");
+    store.sendMessage({
+      project_id: project.id,
+      author: AGENTS[0]!,
+      body,
+      inline_images: ["today.png", "mark.png", "dot.png", "strip.png", "bar.png"].map((ref, n) => image(ref, n)) as never,
+    });
+    const refs = (prompt: string) => store.openDecisions().find((d) => d.question.prompt === prompt)!.pictures.inline.map((p) => p.ref).sort();
+    // Its own choices' pictures and the message's other images; not Q1's Dot. Mark is Q2's own choice too, so it stays.
+    expect(refs("Which variant?")).toEqual(["bar.png", "mark.png", "strip.png", "today.png"]);
+    // Q1 never shows Q2's Strip or Bar.
+    expect(refs("Which marker?")).toEqual(["dot.png", "mark.png", "today.png"]);
+  });
+
   test("the excerpt is the prose before the first block, one line, cut", () => {
-    expect(inboxDecisionExcerpt("Hello **there**.\n\n![shot](a.png) See [the plan](x.md).\n\n:::question\nQ?\n:::")).toBe("Hello **there**. See the plan.");
+    expect(inboxDecisionExcerpt("Hello **there**.\n\n![shot](a.png) See [the plan](x.md).\n\n:::question\nQ?\n:::")).toBe("Hello there. See the plan.");
     expect(inboxDecisionExcerpt(":::question\nQ?\n:::")).toBeNull();
     expect(inboxDecisionExcerpt(`${"word ".repeat(200)}\n:::action\nDo\n:::`)!.length).toBeLessThanOrEqual(280);
     expect(orderInboxDecisions([])).toEqual([]);

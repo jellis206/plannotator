@@ -33,7 +33,7 @@
  * PNGs land in .local/proof/toast-fit/.
  */
 
-import { expect, test, type Browser, type BrowserContextOptions, type Locator, type Page } from '@playwright/test';
+import { expect, test, type Browser, type BrowserContextOptions, type Locator, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -51,8 +51,6 @@ const AGENT = 'Claude Code (worktree agent-a0316994da8440ab5)';
 const AGENT_SHORT = 'Claude Code (worktree agent-a0316994da8…';
 const SUBJECT = 'Fix flaky tests/e2e/inbox-attachment-stepping-save.spec.ts on WebKit after the Bun 1.4.4 upgrade (retry worker race)';
 const FILE = 'Q3 Board Deck — FINAL (revised) v12 [approved by legal].md';
-/** What a phone's Looks good says before the agent's name. */
-const LOOKS_GOOD_NEWS = 'Read · Sends in 10 s';
 
 const STOPPED = [
   'The retry worker races the save on WebKit. I attached the deck the board asked about.',
@@ -95,7 +93,7 @@ test.beforeAll(async () => {
   const root = inboxScratch('plannotator-inbox-toast-fit-e2e-');
   const dataDir = join(root, 'data');
   markTourDecided(dataDir);
-  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0' };
+  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_RELAY_URL: 'http://127.0.0.1:9', PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0' };
   const started = spawnSync(binary, ['inbox', '--background'], { env, encoding: 'utf8', timeout: 60_000 });
   rememberInboxOf(dataDir);
   expect(started.status, started.stderr).toBe(0);
@@ -209,15 +207,8 @@ async function heightOf(toast: Locator): Promise<number> {
 
 const pane = (page: Page) => page.locator('section.ib-pane');
 const toastOf = (page: Page) => page.locator('[data-inbox-toast]');
-/** Mark read: the header's button; on a phone, the first item of the ⋯ sheet (approval "inbox-thread-header"). */
-async function pressMarkRead(page: Page, phone: boolean): Promise<void> {
-  if (!phone) {
-    const read = page.locator('[data-mark-read]');
-    await expect(read).toHaveAttribute('aria-pressed', 'false');
-    await read.click();
-    return;
-  }
-  await expect(pane(page).locator('.ib-phead [data-mark-read]')).toHaveCount(0);
+/** Mark read: the first item of the header's ⋯ menu (a phone's sheet), desktop and phone alike. */
+async function pressMarkRead(page: Page, _phone: boolean): Promise<void> {
   await pane(page).locator('[data-thread-more]').click();
   await page.locator('[data-thread-menu] [data-thread-read-item]').click();
 }
@@ -238,26 +229,29 @@ for (const vp of VIEWPORTS) {
       // A phone: what happened first, the name last, so the "…" that cuts the line only ever cuts the name.
       await expect(toast.locator('.ib-tdetail')).toHaveText(vp.phone ? `Stopped · ${AGENT_SHORT}` : `${AGENT_SHORT} was stopped`);
       await expectFits(page, toast, 'stopped Mark read');
+      // Show keys on buttons is off by default: no Z keycap on Undo; Undo still names Z.
+      await expect(toast.locator('.ib-tundo kbd')).toHaveCount(0);
       if (vp.phone) expect(await newsShows(toast.locator('.ib-tdetail'), 'Stopped'), 'stopped Mark read: the news').toBe('shows');
-      // The Inbox stored the name cut at 40 (the server's cap): the thread shows that, and the live region says the
-      // whole sentence, whatever the toast's line cuts.
-      await expect(page.locator('[data-inbox-live]')).toContainText(`Marked read. ${AGENT_SHORT} was stopped.`);
-      await expect(pane(page)).toContainText(AGENT_SHORT);
-      await expect(pane(page)).not.toContainText(AGENT);
+      // The Inbox stores the name whole: the thread shows it, the toast shortens it, and the live region says the
+      // whole sentence with the whole name, whatever the toast's line cuts.
+      await expect(page.locator('[data-inbox-live]')).toContainText(`Marked read. ${AGENT} was stopped.`);
+      await expect(pane(page)).toContainText(AGENT);
       await page.screenshot({ path: join(proofDir, `${vp.name}-stopped-mark-read.png`) });
       if (vp.phone) {
         // Clear of the thread's foot (Reply).
         expect(await overlapsToast(page, 'section.ib-pane .ib-pfoot')).toEqual([]);
       }
       await toast.getByRole('button', { name: /Undo/ }).click();
-      await expect(pane(page).locator('[data-read-line]')).toHaveCount(0);
+      await expect(page.locator('[data-inbox-live]')).toHaveText('Moved back.');
 
       if (!vp.phone) {
         // A row's Mark read while another thread is open names the row's thread: its 120 characters held to two lines.
         await openThread(page, world.threads.merged, /Merged the payouts table/);
+        // The stopped thread was opened above, so its hover action is Mark unread (the owner, 2026-11-25): its row
+        // menu's Mark read.
         const row = page.locator(`.ib-lbody [data-row="${world.threads.stopped}"]`);
-        await row.hover();
-        await row.locator('[data-row-mark-read]').click();
+        await row.locator('[data-thread-id]').click({ button: 'right' });
+        await page.locator(`[data-row-menu="${world.threads.stopped}"] [data-row-action="read"]`).click();
         await expect(toast.locator('.ib-tdetail')).toContainText('Fix flaky tests');
         await expectFits(page, toast, 'row Mark read');
         // Two lines are as tall as before (54 px).
@@ -271,32 +265,32 @@ for (const vp of VIEWPORTS) {
         await toast.getByRole('button', { name: /Undo/ }).click();
       }
 
-      // Looks good: "Goes to <the agent, cut> in 10 s · Moves to Quiet".
+      // Looks good draws no toast (approval "inbox-reaction-tray": the line under the message says it); the live region does.
       await openThread(page, world.threads.merged, /Merged the payouts table/);
-      const ack = pane(page).locator('[data-ack]');
-      await ack.click();
-      // A phone puts the name last.
-      await expect(toast.locator('.ib-tdetail')).toHaveText(vp.phone ? `${LOOKS_GOOD_NEWS} · ${AGENT_SHORT}` : `Goes to ${AGENT_SHORT} in 10 s · Moves to Quiet`);
-      await expectFits(page, toast, 'Looks good');
-      if (vp.phone) expect(await newsShows(toast.locator('.ib-tdetail'), LOOKS_GOOD_NEWS), 'Looks good: the news').toBe('shows');
-      await expect(page.locator('[data-inbox-live]')).toContainText(`Goes to ${AGENT_SHORT} in 10 seconds and moves to Quiet.`);
-      await page.screenshot({ path: join(proofDir, `${vp.name}-looks-good.png`) });
-      await toast.getByRole('button', { name: /Undo/ }).click();
-      await expect(ack).toHaveAttribute('aria-pressed', 'false');
+      // The 👍 on the newest message, from its ⋯ (a computer's menu, a phone's sheet); the same press takes it back.
+      const looksGood = async () => {
+        await pane(page).locator('[data-message-more]').last().click();
+        await page.locator('[data-menu-reaction="👍"]').first().click();
+      };
+      await looksGood();
+      await expect(pane(page).locator('[data-ack-pill]')).toHaveCount(1);
+      await expect(page.locator('[data-inbox-live]')).toContainText(`Goes to ${AGENT} in 10 seconds and moves to Quiet.`);
+      await expect(toast).toHaveCount(0);
+      await looksGood();
+      await expect(pane(page).locator('[data-ack-pill]')).toHaveCount(0);
 
-      // Draft saved: the Drafts chip on screen beside the words.
+      // Draft saved: the Reopen chip on screen beside the words.
       await page.goto(world.url);
       await page.locator('[data-open-compose]:visible').first().click();
       const dialog = page.locator('dialog[data-compose]');
       await dialog.locator('[data-compose-text] textarea').fill(`A draft for ${PROJECT}, kept from ${vp.name} px.`);
-      // Closing asks to keep or discard (a phone's sheet has Cancel; a window, Escape).
+      // Closing keeps it as a draft, with no question (a phone's sheet has Cancel; a window, Escape).
       if (vp.phone) await dialog.locator('[data-compose-cancel]').click();
       else await page.keyboard.press('Escape');
-      await dialog.locator('[data-compose-keep]').click();
       await expect(dialog).toHaveCount(0);
       await expect(toast).toContainText('Draft saved');
       await expectFits(page, toast, 'Draft saved');
-      await expect(toast.locator('[data-toast-action]')).toHaveText('Drafts');
+      await expect(toast.locator('[data-toast-action]')).toHaveText('Reopen');
       // One line is as tall as before (40 px).
       if (!vp.phone) expect(await heightOf(toast), 'Draft saved: one line, height').toBe(40);
       await page.screenshot({ path: join(proofDir, `${vp.name}-draft-saved.png`) });
@@ -357,11 +351,12 @@ test('a phone: a toast keeps above a full-screen file\'s bar and its name chip (
 test('a touch tablet (768, coarse pointer): the desktop toast, no key hint, 44 px targets for Undo and the × (break 14)', async ({ browser }) => {
   const page = await open(browser, { viewport: { width: 768, height: 1024 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
   try {
+    // Show keys on buttons on (off by default), so the tablet's own rule is what hides the hint.
+    await page.context().addInitScript(() => (document.cookie = 'plannotator-inbox-key-hints=on; path=/'));
     await openThread(page, world.threads.stopped, /Fix flaky tests/);
     expect(await page.evaluate(() => matchMedia('(pointer: coarse) and (hover: none)').matches)).toBe(true);
-    const read = page.locator('[data-mark-read]');
-    await expect(read).toHaveAttribute('aria-pressed', 'false');
-    await read.click();
+    await pane(page).locator('[data-thread-more]').tap();
+    await page.locator('[data-thread-menu] [data-thread-read-item]').tap();
     const toast = toastOf(page);
     await expectFits(page, toast, 'tablet Mark read');
     await expect(toast).not.toHaveClass(/ib-toast-phone/);
@@ -386,6 +381,8 @@ test('a touch tablet (768, coarse pointer): the desktop toast, no key hint, 44 p
 test('a narrow desktop window (the phone layout, a mouse and keys) keeps Reply and Undo\'s Z, and says "Press Z to undo" (break 15)', async ({ browser }) => {
   const page = await open(browser, { viewport: { width: 600, height: 800 } });
   try {
+    // Show keys on buttons on (off by default): this checks the Z hint is kept in the phone layout.
+    await page.context().addInitScript(() => (document.cookie = 'plannotator-inbox-key-hints=on; path=/'));
     await openThread(page, world.threads.stopped, /Fix flaky tests/);
     expect(await page.evaluate(() => matchMedia('(pointer: coarse) and (hover: none)').matches)).toBe(false);
     await pressMarkRead(page, true);
@@ -399,7 +396,7 @@ test('a narrow desktop window (the phone layout, a mouse and keys) keeps Reply a
     await page.screenshot({ path: join(proofDir, '600-narrow-window.png') });
     // Z undoes, as the hint says.
     await page.keyboard.press('z');
-    await expect(pane(page).locator('[data-read-line]')).toHaveCount(0);
+    await expect(page.locator('[data-inbox-live]')).toHaveText('Moved back.');
     await expect(toast).toHaveCount(0);
   } finally {
     await page.context().close();

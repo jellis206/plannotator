@@ -17,7 +17,7 @@
  * `bunx playwright test -c tests/e2e/playwright.config.ts inbox-thread-panel.spec.ts`.
  */
 
-import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type Browser, type BrowserContext, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -352,7 +352,7 @@ test('full screen, the Artifacts view and a file beside the thread all come back
   // Full screen: the list hides, Escape leaves it, the next Escape closes the thread.
   await row(page, threads.release).click();
   await expect(subject(page)).toBeVisible();
-  await page.getByRole('button', { name: /^Hide the sidebar and the list/ }).click();
+  await page.locator('.ib-listcol .ib-handle-hit').click();
   await expect(page.locator('.pn-inbox[data-thread-full]')).toBeVisible();
   await expect(list(page)).toBeHidden();
   await page.keyboard.press('Escape');
@@ -363,7 +363,7 @@ test('full screen, the Artifacts view and a file beside the thread all come back
 
   // The address leaving the thread while in full screen (Back, a link): the sidebar and the list come back with the empty panel.
   await row(page, threads.release).click();
-  await page.getByRole('button', { name: /^Hide the sidebar and the list/ }).click();
+  await page.locator('.ib-listcol .ib-handle-hit').click();
   await expect(page.locator('.pn-inbox[data-thread-full]')).toBeVisible();
   await page.evaluate(() => {
     window.location.hash = '';
@@ -401,7 +401,7 @@ test('full screen, the Artifacts view and a file beside the thread all come back
 test('the sidebar closed: the list keeps its width and the panel takes the room', async ({ browser }) => {
   const page = await open(browser);
   const before = (await empty(page).boundingBox())!;
-  await page.locator('.ib-lhead button[aria-label^="Toggle Sidebar"]').first().click();
+  await page.locator('[data-window-strip] button[aria-label^="Toggle Sidebar"]').first().click();
   await expect(page.locator('.ib-sb')).toHaveAttribute('data-state', 'collapsed');
   await expect.poll(async () => (await empty(page).boundingBox())!.width).toBeGreaterThan(before.width + 150);
   expect(await width(page)).toBe(380);
@@ -421,7 +421,8 @@ test('a project route, Settings and the Board keep their own screens; the empty 
 
   await page.goto(`${world.url}#settings`);
   await expect(page.locator('.ib-spage')).toBeVisible();
-  await expect(empty(page)).toHaveCount(0);
+  // Settings keeps the list and its panel behind it, hidden, for the way back.
+  await expect(empty(page)).toBeHidden();
 
   await page.goto(`${world.url}#board`);
   await expect(page.locator('.ib-bpage, [data-board-off]').first()).toBeVisible();
@@ -441,7 +442,7 @@ test('search opens its thread in the panel, and closing it returns to the empty 
   const hit = palette.locator('[role="option"]', { hasText: 'Refund events' }).first();
   await expect(hit).toBeVisible();
   await hit.click();
-  await expect(subject(page)).toContainText('Trust the webhook');
+  await expect(subject(page)).toHaveAccessibleName(/Trust the webhook/);
   expect(await width(page)).toBe(380);
   await page.keyboard.press('Escape');
   await expect(empty(page)).toBeVisible();
@@ -502,7 +503,7 @@ test('a window too narrow for two panes stacks as today and never shows the pane
   await expect(list(page)).not.toHaveClass(/ib-narrow/);
 
   // Closing the sidebar makes the room.
-  await page.locator('.ib-lhead button[aria-label^="Toggle Sidebar"]').first().click();
+  await page.locator('[data-window-strip] button[aria-label^="Toggle Sidebar"]').first().click();
   await expect(empty(page)).toBeVisible();
   await page.context().close();
 });
@@ -587,7 +588,7 @@ test('a thread on a linked machine opens in the panel and closes to the empty pa
   await expect(page.locator('.ib-lbody [data-thread-id]:visible').filter({ hasText: 'There' }).first()).toBeVisible({ timeout: 30_000 });
   await expect(empty(page)).toBeVisible();
   await page.locator('.ib-lbody [data-thread-id]:visible').filter({ hasText: 'There' }).first().click();
-  await expect(subject(page)).toHaveText('On the MacBook');
+  await expect(subject(page)).toHaveAccessibleName(/On the MacBook$/);
   expect(await width(page)).toBe(380);
   await page.getByRole('button', { name: 'Close the thread' }).click();
   await expect(empty(page)).toBeVisible();

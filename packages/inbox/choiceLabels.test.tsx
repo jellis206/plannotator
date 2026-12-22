@@ -214,10 +214,10 @@ test.skipIf(!hasDom)("the folded lines say the picked labels' words, never their
 test.skipIf(!hasDom)('the answers a sent reply carried, opened: the labels as words', async () => {
   const el = await render(sample());
   act(() => article(el, R1).querySelector<HTMLButtonElement>('[data-fold-head]')!.click());
-  await until(() => article(el, R1).querySelectorAll('[data-sent-answer]').length === 2, 'the sent answers');
-  const rows = [...article(el, R1).querySelectorAll('[data-sent-answer]')];
+  await until(() => article(el, R1).querySelectorAll('[data-sent-group^="q:"] [data-sent-row]').length === 2, 'the sent answers');
+  const rows = [...article(el, R1).querySelectorAll('[data-sent-group^="q:"] [data-sent-row]')];
   expect(rows.map(text)).toEqual(['Q1 Which discount should the promo run? 15% off', 'Q2 Which channels announce it? Email, push notification, In-app banner']);
-  expect(rows[0]!.getAttribute('aria-label')).toBe('Q1, Which discount should the promo run?: 15% off. Show the question.');
+  expect(rows[0]!.tagName).toBe('BUTTON');
   // The reply's own body (the agent's copy) is not drawn: its markdown never shows.
   expect(article(el, R1).textContent).not.toContain('](');
 });
@@ -232,8 +232,16 @@ test.skipIf(!hasDom)('the live card draws the label as markdown: a link and code
   expect(card.textContent).not.toContain('](');
 });
 
+/** The sample with one more question on the latest message, left open: the list shows only while a question is unanswered (approval "reply-bar-pairs"). */
+function sampleWithOpen(): InboxThread {
+  const thread = sample();
+  const body = [LATEST, '', ':::question', 'Send it on a Monday?', '', '- [ ] Yes', '- [ ] No', ':::'].join('\n');
+  const latest = questionsOf(M2, body, (q) => (q.position === 0 ? { state: 'picked', revision: 1, picked_at: '2026-10-26T13:20:00.000Z', answer: answerFor(q, ['[Beta list](forecast-15.html)']) } : {}));
+  return { ...thread, messages: thread.messages.map((m) => (m.id === M2 ? { ...m, body, questions: latest } : m)) };
+}
+
 test.skipIf(!hasDom)("the open questions list's Draft and the answers going with the reply: the pick as words", async () => {
-  const el = await render(sample());
+  const el = await render(sampleWithOpen());
   await press(el.querySelector<HTMLElement>('[data-open-questions]')!);
   await until(() => !!document.querySelector('[data-open-questions-list]'), 'the list');
   const row = document.querySelector('[data-open-questions-list] .ib-oq-row')!;

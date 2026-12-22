@@ -21,11 +21,12 @@
  * `bunx playwright test -c tests/e2e/playwright.config.ts inbox-option-card-desktop.spec.ts`.
  */
 
-import { chromium, expect, test, type Browser, type Page } from '@playwright/test';
+import { chromium, expect, test, type Browser, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { SimAgent, scratchProject } from '../../scripts/inbox-sim';
+import { openOptionInFileViewer } from './option-viewer';
 import { inboxScratch, removeInboxScratch } from './inbox-scratch';
 import { NO_BROWSER } from '../helpers/no-browser';
 import { png } from './phone-touch';
@@ -53,6 +54,7 @@ async function world() {
   const env = {
     PATH: process.env.PATH ?? '',
     HOME: root,
+    PLANNOTATOR_RELAY_URL: 'http://127.0.0.1:9',
     PLANNOTATOR_DATA_DIR: join(root, 'data'),
     PLANNOTATOR_BROWSER: NO_BROWSER,
     NO_BROWSER,
@@ -149,9 +151,8 @@ const caption = (page: Page) => page.locator('[data-option-caption]');
 async function open(page: Page, url: string, thread: string, letter: string) {
   await page.goto('about:blank');
   await page.goto(`${url}#thread=${thread}`);
-  const zoom = page.getByRole('button', { name: `Zoom: Option ${letter}` }).first();
-  await zoom.scrollIntoViewIfNeeded();
-  await zoom.click();
+  await expect(page.locator('[data-question-zoom]').first()).toBeVisible();
+  await openOptionInFileViewer(page, thread, `Option ${letter}`);
   await expect(pane(page)).toHaveAttribute('data-full-view', '');
   await expect(caption(page)).toHaveAttribute('data-option-caption', letter);
   await expect(pane(page).locator('[data-image-zoom]')).toBeVisible();
@@ -607,7 +608,7 @@ test('the full name of a cut name shows on hover and goes with the step; the las
   }
 });
 
-test('the comment box\'s ⌄ takes the card with the tools and restoring waits for the picture; Save it and go on leaves focus on the arrow', async () => {
+test('the comment box\'s ⌄ takes the card with the tools and restoring waits for the picture; a comment typed on it never stops Next, which keeps focus', async () => {
   test.setTimeout(240_000);
   const { root, url, agent, thread } = await world();
   const browser: Browser = await chromium.launch();
@@ -625,12 +626,16 @@ test('the comment box\'s ⌄ takes the card with the tools and restoring waits f
     expect(await opacity(), 'not back while the picture is still easing').toBeLessThan(0.1);
     await expect.poll(opacity).toBe(1);
 
-    // A comment typed on the picture, then Next: the question row asks; Save it and go on steps and puts focus back on the arrow.
+    // A comment typed on the picture, then Next: it steps on that press (nothing asks) and focus stays on the arrow.
     await page.getByPlaceholder(/Comment on this image/).fill('A note on this picture');
     await page.locator('[data-option-step="next"]').click();
-    await page.getByRole('button', { name: 'Save it and go on' }).click();
     await expect(caption(page)).toHaveAttribute('data-option-caption', 'C');
+    await expect(page.locator('[data-step-guard]')).toHaveCount(0);
     await expect.poll(() => page.evaluate(() => document.activeElement?.getAttribute('data-option-step'))).toBe('next');
+    // Back on B: the words wait in its box.
+    await page.locator('[data-option-step="prev"]').click();
+    await expect(caption(page)).toHaveAttribute('data-option-caption', 'B');
+    await expect(page.getByPlaceholder(/Comment on this image/)).toHaveValue('A note on this picture');
     await context.close();
   } finally {
     await browser.close().catch(() => {});
@@ -647,9 +652,7 @@ test('on a tablet (touch, wider than a phone) the arrows are 44 px and the pictu
     const context = await browser.newContext({ viewport: { width: 1024, height: 768 }, hasTouch: true, isMobile: true });
     const page = await context.newPage();
     await page.goto(`${url}#thread=${thread}`);
-    const zoom = page.getByRole('button', { name: 'Zoom: Option B' }).first();
-    await zoom.scrollIntoViewIfNeeded();
-    await zoom.tap();
+    await openOptionInFileViewer(page, thread, 'Option B');
     await expect(caption(page)).toHaveAttribute('data-option-caption', 'B');
     await atRest(page);
     for (const dir of ['prev', 'next']) {

@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { cleanWindowRecord, INBOX_DEBUG_BATCH_RECORDS, INBOX_DEBUG_ID_HEADER, INBOX_DEBUG_PATH } from '../shared/inbox/debug-log';
-import { createDebugRecorder, DEBUG_BUFFER_RECORDS } from './debugLog';
+import { createAliveMarker, createDebugRecorder, DEBUG_BUFFER_RECORDS, openRoute, watchDebugRequests } from './debugLog';
+import { readJson } from './apiError';
+import { wholeBody } from './apiBody';
 
 type Rec = Record<string, unknown>;
 
@@ -22,6 +24,38 @@ const never = () => new Promise<Response>(() => {});
 const tick = () => new Promise((done) => setTimeout(done, 0));
 
 describe('the window recorder', () => {
+  test("a watched request is timed (first byte, size, others out, the caller's parse) and the caller reads the same answer", async () => {
+    const big = JSON.stringify({ rows: Array.from({ length: 3000 }, (_, i) => ({ i, words: 'quill harbor ledger' })) });
+    const heard: { path: string; inFlight: number; head: number; bytes?: number; parsed: number[] }[] = [];
+    const stop = watchDebugRequests((path, inFlight) => {
+      const seen = { path, inFlight, head: 0, bytes: undefined as number | undefined, parsed: [] as number[] };
+      heard.push(seen);
+      return { head: () => void seen.head++, end: (bytes) => void (seen.bytes = bytes), parsed: (ms) => void seen.parsed.push(ms) };
+    });
+    try {
+      const recorder = createDebugRecorder({ storage: localStore(), fetch: (async () => new Response(big)) as unknown as typeof fetch });
+      const response = await recorder.tracked(`/api/inbox/threads/${MSG}`);
+      const body = await readJson<{ rows: unknown[] }>(response);
+      await tick();
+      expect(body.rows.length).toBe(3000);
+      expect(heard).toHaveLength(1);
+      expect(heard[0]).toMatchObject({ path: `/api/inbox/threads/${MSG}`, inFlight: 0, head: 1, bytes: big.length });
+      expect(heard[0]!.parsed).toHaveLength(1);
+      expect(heard[0]!.parsed[0]!).toBeGreaterThanOrEqual(0);
+      // A thread read takes its body whole into a new answer (apiBody.ts): that answer's parse is the one timed.
+      const whole = await wholeBody(await recorder.tracked('/api/inbox/threads'), () => {});
+      expect((await readJson<{ rows: unknown[] }>(whole)).rows.length).toBe(3000);
+      await tick();
+      expect(heard[1]!.parsed).toHaveLength(1);
+      // Without a watch nothing about the answer changes.
+      stop();
+      const plain = await createDebugRecorder({ storage: localStore(), fetch: (async () => new Response(big)) as unknown as typeof fetch }).tracked('/api/inbox/threads');
+      expect(Object.getOwnPropertyNames(plain)).not.toContain('text');
+    } finally {
+      stop();
+    }
+  });
+
   test('a request is noted from start to end, with an id on the request itself, and no body or query', async () => {
     const storage = localStore();
     let sent: Headers | null = null;
@@ -341,5 +375,50 @@ describe('the wrapper changes nothing about the request', () => {
     await tick();
     recorder.save();
     expect(storage.records().map((r) => r.ev)).toEqual(['req_start', 'req_head', 'req_fail']);
+  });
+});
+
+describe('the crash breadcrumb', () => {
+  const FILE = 'att_01J9Z3V5K8Q2W4E6R7T8Y9M0NP';
+  const tabStore = () => {
+    const values = new Map<string, string>();
+    return { getItem: (k: string) => values.get(k) ?? null, setItem: (k: string, v: string) => void values.set(k, v), removeItem: (k: string) => void values.delete(k) } as unknown as Storage;
+  };
+
+  test('a page that died without leaving is told to the next page in the tab, with what it had open and how big it was', () => {
+    const storage = tabStore();
+    let now = 1000;
+    const dying = createAliveMarker({ storage, page: 'p1000-1', now: () => now });
+    expect(dying.previous()).toBeNull();
+    dying.mark(openRoute(`#thread=${MSG}`), { heap: 300, imgs: 17 });
+    now = 5000;
+    dying.mark(openRoute(`#thread=${MSG}&file=${FILE}&view=full`), { heap: 912, imgs: 190 });
+    // No pagehide: the renderer died. The tab's next page (its Reload) finds the mark.
+    now = 9000;
+    const next = createAliveMarker({ storage, page: 'p9000-2', now: () => now });
+    expect(next.previous()).toEqual({ last_page: 'p1000-1', ms: 4000, thread: MSG, file: FILE, view: 'full', heap: 912, imgs: 190, discarded: false });
+  });
+
+  test('a page that left cleanly leaves nothing: the next page logs no crash', () => {
+    const storage = tabStore();
+    const page = createAliveMarker({ storage, page: 'p1000-1' });
+    page.mark(openRoute(`#thread=${MSG}`));
+    page.clear();
+    expect(createAliveMarker({ storage, page: 'p2000-2' }).previous()).toBeNull();
+  });
+
+  test('no session storage, or a store that throws, records nothing and throws nothing', () => {
+    const throwing = { getItem: () => { throw new Error('denied'); }, setItem: () => { throw new Error('denied'); }, removeItem: () => { throw new Error('denied'); } } as unknown as Storage;
+    for (const storage of [null, throwing]) {
+      const marker = createAliveMarker({ storage, page: 'p1-1' });
+      expect(() => marker.mark(openRoute(`#thread=${MSG}`))).not.toThrow();
+      expect(marker.previous()).toBeNull();
+      expect(() => marker.clear()).not.toThrow();
+    }
+  });
+
+  test('only ids and the view leave the address: a linked page, a search or a question key does not', () => {
+    expect(openRoute(`#thread=${MSG}&file=${FILE}&view=full&linked=docs/salaries.html&q=layoffs`)).toEqual({ thread: MSG, file: FILE, view: 'full' });
+    expect(openRoute('#thread=the layoffs&file=../../etc/passwd&view=zebra')).toEqual({ thread: undefined, file: undefined, view: undefined });
   });
 });

@@ -89,8 +89,22 @@ function ownChild(raw: string[], line: number): boolean {
 }
 
 /**
+ * The string opening at `quote` is a `kill -0` existence probe and nothing
+ * more: a shell string `kill -0 <pid>` with no other kill in it, or the argv
+ * list / spawn arguments `"kill", "-0"` (`["-0", …]`).
+ */
+function killZeroProbe(text: string, quote: number): boolean {
+  const q = text[quote]!;
+  const close = text.indexOf(q, quote + 1);
+  if (close < 0) return false;
+  const inner = text.slice(quote + 1, close);
+  if (/^\s*kill\s+-0(?![\w-])/.test(inner)) return !/\b(?:kill|pkill|killall)\b/.test(inner.replace(/\bkill\s+-0(?![\w-])/g, ""));
+  return inner.trim() === "kill" && /^\s*,\s*\[?\s*(["'`])-0\1/.test(text.slice(close + 1));
+}
+
+/**
  * Signals in a file that handles Inbox processes: `process.kill` with any
- * signal but 0, a `kill`/`pkill`/`killall` run through spawn/exec or written
+ * signal but 0 (and `kill -0`, a probe, in a string or argv), a `kill`/`pkill`/`killall` run through spawn/exec or written
  * as a shell command in a string, and `kill` taken off `process`.
  */
 export function signalFindings(source: string): string[] {
@@ -108,9 +122,14 @@ export function signalFindings(source: string): string[] {
     add(m.index!, `process.kill(${args.join(", ")})`);
   }
   // A shell command in a string or template literal, or an argv list: "kill -9 …", `kill ${pid}`, ["kill", …].
-  for (const m of text.matchAll(/["'`]\s*(?:kill|pkill|killall)(?:\s|["'`])/g)) add(m.index!, `${m[0].trim()}…`);
+  // `kill -0 <pid>` is an existence probe like `process.kill(pid, 0)`: it sends nothing.
+  for (const m of text.matchAll(/["'`]\s*(?:kill|pkill|killall)(?:\s|["'`])/g)) {
+    if (!killZeroProbe(text, m.index!)) add(m.index!, `${m[0].trim()}…`);
+  }
   // spawn("kill", …) / execSync("pkill …") and friends.
-  for (const m of text.matchAll(/\b(?:spawn|spawnSync|exec|execSync|execFile|execFileSync)\s*\(\s*["'`]\s*(?:kill|pkill|killall)\b/g)) add(m.index!, m[0]);
+  for (const m of text.matchAll(/\b(?:spawn|spawnSync|exec|execSync|execFile|execFileSync)\s*\(\s*(["'`])\s*(?:kill|pkill|killall)\b/g)) {
+    if (!killZeroProbe(text, m.index! + m[0].lastIndexOf(m[1]!))) add(m.index!, m[0]);
+  }
   // const { kill } = process; const kill = process.kill; process.kill.bind(…)
   for (const m of text.matchAll(/\{[^{}]*\bkill\b[^{}]*\}\s*=\s*(?:globalThis\.)?process\b|=\s*(?:globalThis\.)?process\.kill\b(?!\s*\()|\bprocess\.kill\.(?:bind|call|apply)\b/g)) add(m.index!, m[0]);
   return [...new Set(found)];
@@ -150,7 +169,7 @@ export function homePathFindings(source: string): string[] {
 }
 
 /** The agents' own folders the Inbox writes to (packages/server/inbox-agents.ts, its notes). */
-const AGENT_DIR = String.raw`(?:\.claude|\.codex|\.gemini|\.qwen|\.cursor|\.kiro|\.pi|\.vibe|\.copilot|\.config["'\`]?\s*,\s*["'\`](?:opencode|amp|devin|Claude)|\.config[/\\](?:opencode|amp|devin|Claude)|Library[/\\]Application Support[/\\]Claude|Library["'\`]\s*,\s*["'\`]Application Support)(?![\w.-])`;
+const AGENT_DIR = String.raw`(?:\.claude|\.codex|\.gemini|\.qwen|\.cursor|\.kiro|\.pi|\.vibe|\.copilot|\.config["'\`]?\s*,\s*["'\`](?:opencode|amp|devin|muse|Claude)|\.config[/\\](?:opencode|amp|devin|muse|Claude)|Library[/\\]Application Support[/\\]Claude|Library["'\`]\s*,\s*["'\`]Application Support)(?![\w.-])`;
 
 /**
  * A path from the real home directory to an agent's own folder (`~/.codex`,
@@ -211,4 +230,46 @@ export function inboxServerFindings(source: string, isStandaloneScript: boolean)
     }
   }
   return found;
+}
+
+/**
+ * An argv that has the CLI start (or reach, starting it when none runs) a
+ * detached Inbox: `inbox --background|--no-open|--open|call|projects`, or
+ * `card` with its JSON, a subcommand or forwarded args.
+ */
+const CLI_INBOX_ARGV = /["'](?:inbox["']\s*,\s*["'](?:--background|--no-open|--open|call|projects)["']|card["']\s*,\s*(?:\.\.\.|["']\{|["'](?:list|create|move|show)["']))/g;
+/** The file runs the CLI: the hook entry (`index.ts`) or a `plannotator` binary, through a spawn. */
+const RUNS_CLI = /\bindex\.ts\b|["'`]plannotator["'`]\s*\)|\/plannotator["'`]/;
+const SPAWNS = /\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(/;
+
+/** The innermost bracket open at `index` is `[` (an argv), not a call's `(` such as `join(dataDir, "inbox", "projects")`. */
+function inArrayLiteral(text: string, index: number): boolean {
+  let depth = 0;
+  for (let i = index - 1; i >= 0; i--) {
+    const c = text[i]!;
+    if (c === ")" || c === "]" || c === "}") depth++;
+    else if (c === "(" || c === "[" || c === "{") {
+      if (depth === 0) return c === "[";
+      depth--;
+    }
+  }
+  return false;
+}
+
+/**
+ * A test that has the CLI start an Inbox process (see `CLI_INBOX_ARGV`) but never
+ * registers its folder for the sweep that outlives the runner:
+ * `stopInboxesUnderWhenGone(root)` (tests/helpers/inbox-process.ts). Without it a
+ * runner killed before its hooks leaves a detached Inbox running for good.
+ * `createInboxWorld` registers its world's folder, so it excuses a file only when
+ * the file makes no temp folder of its own that an Inbox could start under.
+ */
+export function unsweptInboxFindings(source: string): string[] {
+  const text = stripComments(source);
+  if (!RUNS_CLI.test(text) || !SPAWNS.test(text)) return [];
+  const start = [...text.matchAll(CLI_INBOX_ARGV)].find((match) => inArrayLiteral(text, match.index!));
+  if (!start) return [];
+  if (/\bstopInboxesUnderWhenGone\s*\(/.test(text)) return [];
+  if (/\bcreateInboxWorld\s*\(/.test(text) && !/\bmkdtemp(?:Sync)?\s*\(/.test(text)) return [];
+  return [`${lineOf(text, start.index!)}: starts an Inbox process through the CLI without stopInboxesUnderWhenGone(root) for the folder it runs in`];
 }

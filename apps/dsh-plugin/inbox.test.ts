@@ -42,7 +42,8 @@ afterEach(() => {
 });
 
 const TICK = 40;
-const ON = { PLANNOTATOR_INBOX_TOOL: "1" } as NodeJS.ProcessEnv;
+// The switch on, and the scratch data dir counted as one the person turned the Inbox on in (packages/shared/inbox/turned-on.ts).
+const ON = { PLANNOTATOR_INBOX_TOOL: "1", PLANNOTATOR_TEST_INBOX_ON: "1" } as NodeJS.ProcessEnv;
 
 /** One fake DSH agent: what the plugin reads and the two ways a turn goes in. */
 class FakeAgent implements DshInboxAgent {
@@ -138,7 +139,7 @@ class FakeAgent implements DshInboxAgent {
 /** The fake DSH process: its agents, services and event bus. */
 class FakeDsh {
   readonly agents = new Map<string, FakeAgent>();
-  readonly listeners = new Map<string, ((payload: any) => unknown)[]>();
+  readonly listeners = new Map<string, ((...args: any[]) => unknown)[]>();
   readonly tools: DshToolDefinition[] = [];
   readonly warnings: string[] = [];
   readonly services: Record<string, unknown>;
@@ -210,8 +211,8 @@ class FakeDsh {
     }
   }
 
-  emit(event: string, payload: unknown): void {
-    for (const listener of this.listeners.get(event) ?? []) listener(payload);
+  emit(event: string, ...args: unknown[]): void {
+    for (const listener of this.listeners.get(event) ?? []) listener(...args);
   }
 
   /** A new session, as DSH creates one: in the registry, then `agent/created`. */

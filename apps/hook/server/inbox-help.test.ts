@@ -19,7 +19,7 @@ import { QUESTION_AUTHORING_GUIDE } from "@plannotator/core/question-block";
 import { HARNESSES, harnessPanel, shellLine } from "@plannotator/inbox/harnesses";
 import { parseInboxQuestionBlocks, parseInboxSupersedeRef } from "@plannotator/core/inbox-questions";
 import { startInboxServer } from "@plannotator/server/inbox";
-import { INBOX_FILLED_ARGUMENTS, INBOX_STEPS_LEAD } from "@plannotator/shared/inbox/connection";
+import { INBOX_FILLED_ARGUMENTS, INBOX_STEPS_LEAD, inboxAgentWords } from "@plannotator/shared/inbox/connection";
 import { formatTopLevelHelp } from "./cli";
 import { INBOX_AGENT_LABELS, inboxAttachmentKind, inboxAttachmentNameRefusal } from "@plannotator/core/inbox-types";
 import { INBOX_TOOL_HOSTS } from "@plannotator/shared/config";
@@ -76,6 +76,11 @@ afterAll(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
+// Changing how the list's rows look (approval "inbox-rows-settings-page"): an agent asked in passing finds the command here.
+test("the guide says how to change the person's rows: the command, set, and undo", () => {
+  for (const words of ["plannotator inbox rows`", "plannotator inbox rows set <name>=<value>", "plannotator inbox rows undo"]) expect(help).toContain(words);
+});
+
 describe("the guide against what it describes", () => {
   test("every tool a real Inbox registers has a section, and every argument named is in its schema", async () => {
     const savedPath = process.env.PATH;
@@ -99,11 +104,15 @@ describe("the guide against what it describes", () => {
         }
         // And the reverse: every served argument is named, filled for the agent, or explained in the tool's lines.
         const text = guide.lines.join("\n");
+        // The tool's section as the guide prints it: a field that comes with a capability (send_message's `steps`) is
+        // added there, not in TOOL_GUIDE's fixed lines.
+        const section = help.slice(help.indexOf(`\n### ${tool.name}\n`) + 1).split("\n### ")[0]!;
         for (const property of properties) {
           const covered =
             guide.args.includes(property) ||
             (INBOX_FILLED_ARGUMENTS as readonly string[]).includes(property) ||
-            text.includes(`\`${property}\``);
+            text.includes(`\`${property}\``) ||
+            section.includes(`\`${property}\``);
           expect(covered, `${tool.name}'s argument ${property} is not in the guide`).toBe(true);
         }
       }
@@ -159,8 +168,8 @@ describe("the guide against what it describes", () => {
     for (const sub of subcommands) expect(help).toContain(`plannotator inbox ${sub}`);
   });
 
-  test("names the data dir it was given", () => {
-    expect(help).toContain(`\`${join(DATA_DIR, "inbox")}\``);
+  test("names no place of the person's files on disk (files save makes a copy), but the config file it was given", () => {
+    expect(help).not.toContain(join(DATA_DIR, "inbox"));
     expect(help).toContain(`\`${join(DATA_DIR, "config.json")}\``);
   });
 
@@ -199,23 +208,29 @@ describe("the guide against what it describes", () => {
     // The check bites: on, both name it.
     expect(help).toContain("\n### card\n");
     expect(cardText(help).length).toBeGreaterThan(0);
+    // Clearing initiatives out is in `plannotator card --help` and the nudge, not here (the owner: no bloat).
+    expect(help).not.toMatch(/work is done, delete|\bdelete it \(/);
     expect(formatTopLevelHelp({ board: true })).toContain("plannotator card ");
   });
 
-  // What regresses: an agent whose person never turned thread steps on reads about them in the guide
-  // (approval "inbox-thread-steps": off adds zero words), or, on, a guide that names a field the Inbox does not take.
-  test("with thread steps off the guide says nothing of them; on, it covers the steps tool and send_message's field as served", async () => {
+  // What regresses: a guide that leaves thread steps out for an agent (the checklist is on for everybody: the
+  // person's switch only hides it in the window), names a field the Inbox does not take, or names steps while code
+  // review only, which lists no steps action.
+  test("the guide covers the steps tool and send_message's field as a real Inbox serves them, with the checklist hidden too; code review only, nothing", async () => {
     const word = /(?<![A-Za-z_])steps(?![A-Za-z_])/gi;
     const hits = (text: string) => [...text.matchAll(word)].map((m) => text.slice(Math.max(0, m.index! - 40), m.index! + 20));
-    expect(hits(help)).toEqual([]);
-    expect(hits(helpBoardOff)).toEqual([]);
-    const helpSteps = formatInboxHelp({ command: COMMAND, dataDir: DATA_DIR, platform: "linux", steps: true });
-    expect(helpSteps).toContain("\n### steps\n");
-    expect(helpSteps).toContain(`steps: ${INBOX_STEPS_LEAD}`);
-    expect(helpSteps).toContain("plannotator inbox steps [--session <id>] <thread> --json '<list>'");
+    const reviewOnly = formatInboxHelp({ command: COMMAND, dataDir: DATA_DIR, platform: "linux", words: inboxAgentWords({ inboxReviewOnly: true }) });
+    expect(hits(reviewOnly)).toEqual([]);
+    for (const helpSteps of [help, helpBoardOff]) {
+      expect(helpSteps).toContain("\n### steps\n");
+      expect(helpSteps).toContain(`steps: ${INBOX_STEPS_LEAD}`);
+      expect(helpSteps).toContain("plannotator inbox steps [--session <id>] <thread> --json '<list>'");
+    }
+    const helpSteps = helpBoardOff;
     const savedData = process.env.PLANNOTATOR_DATA_DIR;
     process.env.PLANNOTATOR_DATA_DIR = join(root, "served-steps-data");
-    const server = await startInboxServer({ dataDir: join(root, "served-steps-data"), steps: true, phones: false });
+    // The person hid the checklist in the window: agents are served steps all the same.
+    const server = await startInboxServer({ dataDir: join(root, "served-steps-data"), steps: false, phones: false });
     const client = new Client({ name: "inbox-help-test", version: "1.0.0" });
     try {
       await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${server.port}/mcp`)));
@@ -251,7 +266,7 @@ describe("plannotator inbox --help as a process", () => {
     for (const argv of [["inbox", "--help"], ["inbox", "mcp", "--help"]]) {
       const proc = Bun.spawn([process.execPath, entry, ...argv], {
         cwd: root,
-        env: { PATH: `${trapBin}:${process.env.PATH ?? "/usr/bin:/bin"}`, HOME: home, TMPDIR: tmpdir(), PLANNOTATOR_DATA_DIR: dataDir },
+        env: { PATH: `${trapBin}:${process.env.PATH ?? "/usr/bin:/bin"}`, HOME: home, TMPDIR: tmpdir(), PLANNOTATOR_RELAY_URL: "http://127.0.0.1:9", PLANNOTATOR_DATA_DIR: dataDir },
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
@@ -263,7 +278,7 @@ describe("plannotator inbox --help as a process", () => {
       expect(stdout).toContain("\n### send_message\n");
       // The stdio entry it names is this CLI: bun plus the entry script, from source.
       expect(stdout).toContain(`${shellLine([entry])} inbox mcp`);
-      expect(stdout).toContain(`\`${join(dataDir, "inbox")}\``);
+      expect(stdout).toContain(`\`${join(dataDir, "config.json")}\``);
     }
     expect(existsSync(join(dataDir, "inbox"))).toBe(false);
   }, 30_000);
@@ -276,7 +291,7 @@ describe("plannotator inbox --help as a process", () => {
     const run = async (argv: string[]) => {
       const proc = Bun.spawn([process.execPath, entry, ...argv], {
         cwd: root,
-        env: { PATH: `${trapBin}:${process.env.PATH ?? "/usr/bin:/bin"}`, HOME: home, TMPDIR: tmpdir(), PLANNOTATOR_DATA_DIR: dataDir },
+        env: { PATH: `${trapBin}:${process.env.PATH ?? "/usr/bin:/bin"}`, HOME: home, TMPDIR: tmpdir(), PLANNOTATOR_RELAY_URL: "http://127.0.0.1:9", PLANNOTATOR_DATA_DIR: dataDir },
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
@@ -297,7 +312,7 @@ describe("plannotator inbox --help as a process", () => {
 });
 
 // Each host with Plannotator's own inbox tool must be in the guide an agent reads from every wake
-// ("how it works: plannotator inbox --help"): how to turn the tool on, and that replies arrive by themselves.
+// ("help: plannotator inbox --help"): how to turn the tool on, and that replies arrive by themselves.
 describe("the guide covers every host with Plannotator's inbox tool", () => {
   const section = (title: string) => help.split(`## ${title}`)[1]!.split("\n## ")[0]!;
 

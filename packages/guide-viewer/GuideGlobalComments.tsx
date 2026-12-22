@@ -27,10 +27,11 @@ export const GuideGlobalCommentButton: React.FC<{ onAdd: (anchor: HTMLElement) =
       data-guide-global-comment-add=""
       onClick={() => ref.current && onAdd(ref.current)}
       title="Add global comment"
-      className="flex items-center gap-1.5 rounded-md bg-muted/50 px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+      className="flex min-w-0 max-w-full items-center gap-1.5 rounded-md bg-muted/50 px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
     >
       <GlobeIcon />
-      <span>Global comment</span>
+      {/* Cut with "…" only where the row is narrower than the button (the tab's row in a narrow bare guide). */}
+      <span className="truncate">Global comment</span>
     </button>
   );
 };
@@ -55,7 +56,14 @@ export const GuideGlobalCommentList: React.FC<{ globalComments: GuideGlobalComme
         {comments.map((comment) => {
           const selected = comment.id === selectedId;
           const body = (
-            <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-foreground/90 [overflow-wrap:anywhere]">{comment.text}</p>
+            <>
+              {comment.quote && (
+                <p data-guide-global-comment-quote="" className="mb-1 text-xs italic text-muted-foreground line-clamp-2">
+                  {comment.quote}
+                </p>
+              )}
+              <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-foreground/90 [overflow-wrap:anywhere]">{comment.text}</p>
+            </>
           );
           return (
             <li key={comment.id} data-guide-global-comment={comment.id}>

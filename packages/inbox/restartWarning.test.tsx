@@ -20,12 +20,13 @@ import { createRoot, type Root } from 'react-dom/client';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
+import { NO_BROWSER } from '../../tests/helpers/no-browser';
+import { SERVER_SCRIPT } from '../../tests/helpers/inbox-dom-server-script';
 
 const hasDom = typeof document !== 'undefined';
 const { InboxApp } = (hasDom ? await import('./App') : {}) as typeof import('./App');
 
-const SERVER_SCRIPT = resolve(import.meta.dir, '../../tests/helpers/inbox-dom-server.ts');
 type World = { project: string; restart: { thread: string; session: string; project: string; installPath: string; oldPath: string } };
 
 let child: ReturnType<typeof Bun.spawn> | null = null;
@@ -54,6 +55,30 @@ function loopback(path: string, method = 'GET', body?: string): Promise<{ status
   });
 }
 
+/** The Inbox's event stream at `path`, its `status` frames handed to the window's listener until closed. */
+function relayStatus(path: string, listener: (event: MessageEvent<string>) => void): () => void {
+  let buffer = '';
+  let closed = false;
+  const req = request({ host: '127.0.0.1', port, path, method: 'GET', headers: { Host: `127.0.0.1:${port}` } }, (res) => {
+    res.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString('utf8');
+      const frames = buffer.split('\n\n');
+      buffer = frames.pop() ?? '';
+      for (const frame of frames) {
+        if (closed || !/^event: status$/m.test(frame)) continue;
+        const data = /^data: (.*)$/m.exec(frame)?.[1] ?? '';
+        act(() => listener({ data } as MessageEvent<string>));
+      }
+    });
+  });
+  req.on('error', () => {});
+  req.end();
+  return () => {
+    closed = true;
+    req.destroy();
+  };
+}
+
 /** The Claude Code session's connection polls with these fields (what it loaded, whether it works). */
 async function sessionPolls(body: Record<string, unknown>): Promise<void> {
   const stdin = child!.stdin as import('bun').FileSink;
@@ -79,7 +104,7 @@ beforeAll(async () => {
   if (!hasDom) return;
   dir = realpathSync(mkdtempSync(join(tmpdir(), 'plannotator-inbox-restart-dom-')));
   child = Bun.spawn(['bun', SERVER_SCRIPT, join(dir, 'data'), join(dir, 'projects'), String(TESTS), 'restart'], {
-    env: { ...process.env, DOM_TESTS: '0', PLANNOTATOR_DATA_DIR: join(dir, 'data'), HOME: dir, PLANNOTATOR_INBOX_CONNECT: '0', NO_BROWSER: '/usr/bin/true' },
+    env: { ...process.env, DOM_TESTS: '0', PLANNOTATOR_DATA_DIR: join(dir, 'data'), HOME: dir, PLANNOTATOR_INBOX_CONNECT: '0', NO_BROWSER: '/usr/bin/true', PLANNOTATOR_BROWSER: NO_BROWSER },
     stdin: 'pipe',
     stdout: 'pipe',
     stderr: 'inherit',
@@ -114,10 +139,21 @@ beforeEach(() => {
     const answer = await loopback(String(input), init?.method ?? 'GET', init?.body ? String(init.body) : undefined);
     return new Response(answer.text, { status: answer.status, headers: { 'Content-Type': 'application/json' } });
   }) as typeof fetch;
+  // The event stream is the Inbox's own, but only its `status` frames reach the window: the sidebar's count is
+  // pushed there when a background read of the plugin registry changes it (packages/server/inbox-restart-verdicts.ts).
   savedEventSource = (globalThis as Record<string, unknown>).EventSource;
   (globalThis as Record<string, unknown>).EventSource = class {
-    addEventListener() {}
-    close() {}
+    private readonly path: string;
+    private stops: (() => void)[] = [];
+    constructor(url: string | URL) {
+      this.path = String(url);
+    }
+    addEventListener(type: string, listener: (event: MessageEvent<string>) => void) {
+      if (type === 'status') this.stops.push(relayStatus(this.path, listener));
+    }
+    close() {
+      for (const stop of this.stops.splice(0)) stop();
+    }
   };
   savedClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => void copied.push(text) } });
@@ -256,9 +292,9 @@ test.skipIf(!hasDom)('the sidebar: "Reload Claude Code N", a real button, opens 
   expect(row.querySelector('.ib-rw-label')!.textContent).toBe('Reload Claude Code');
   expect(row.querySelector('.ib-n')!.textContent).toBe(String(count));
   expect(row.textContent).toContain('the plugin from before the update; /reload-plugins loads the new one. Opens Settings, Agents.');
-  // Under the What's new spot and above Settings.
+  // Under the What's new spot and above Settings (its row in the sidebar layout's slot, #2924).
   const foot = document.querySelector('.ib-side-foot')!;
-  const order = [...foot.children].map((el) => (el.matches('[data-restart-sidebar]') ? 'restart' : el.matches('.ib-setrow') ? 'settings' : 'other'));
+  const order = [...foot.children].map((el) => (el.matches('[data-restart-sidebar]') ? 'restart' : el.matches('.ib-setrow, [data-sidebar-item="settings"]') ? 'settings' : 'other'));
   expect(order.indexOf('restart')).toBeLessThan(order.indexOf('settings'));
   await act(async () => row.click());
   await until(() => window.location.hash.includes('settings/agents'), 'Settings → Agents');
@@ -324,6 +360,24 @@ test.skipIf(!hasDom)('the installed plugin behind this Inbox (0.28.24 under Inbo
     host?.remove();
     await openThread();
     await until(() => !!note()?.querySelector('[data-reload-lead="update_plugin"]'), 'the update lead under the reply');
+    // The sidebar's "Reload Claude Code N" counts it too (once the plugin is not updated by itself, nothing else in view
+    // says so), marked as needing the update first, and opens the Settings → Agents above.
+    act(() => root?.unmount());
+    host?.remove();
+    await renderApp();
+    await until(() => !!document.querySelector('[data-restart-sidebar]'), 'the sidebar row, plugin behind');
+    const behind = document.querySelector<HTMLButtonElement>('[data-restart-sidebar]')!;
+    expect(Number(behind.getAttribute('data-restart-update'))).toBeGreaterThanOrEqual(1);
+    await act(async () => behind.click());
+    await until(() => !!document.querySelector('[data-agent-sessions="claude-code"] [data-reload-lead="update_plugin"]'), 'the update lead from the row');
+    // The person updates the plugin: the row stays (a /reload-plugins is still due), without the update step. The
+    // list may answer with the verdict last read; the read it asks for lands and the window hears it by itself.
+    act(() => root?.unmount());
+    host?.remove();
+    installedPlugin('0.28.25');
+    await settle(2_200);
+    await renderApp();
+    await until(() => !!document.querySelector('[data-restart-sidebar]') && !document.querySelector('[data-restart-update]'), 'the row, a reload alone');
   } finally {
     installedPlugin('0.28.25');
     // The Inbox re-reads the registry at most every 2 s; let the next test see 0.28.25 again.

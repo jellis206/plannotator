@@ -9,6 +9,8 @@ import { decrypt } from "@plannotator/shared/crypto";
 import { GUIDE_VIEWER_MANIFEST } from "@plannotator/shared/guide-viewer-manifest";
 import { GUIDE_SNAPSHOT_SCRIPT_ID, parseGuideSnapshot, parseGuideSnapshotJson } from "@plannotator/shared/guide-format";
 import { FIXTURE_V1_LOCAL, FIXTURE_V1_PR } from "@plannotator/shared/guide-format-fixtures";
+import { parseReviewArgs } from "@plannotator/shared/review-args";
+import { assertReviewGuide } from "@plannotator/shared/review-guide-open";
 import { parseGuideShareTtl, runGuideCli } from "./guide-cli";
 
 const PATCH = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n";
@@ -171,6 +173,21 @@ describe("plannotator guide", () => {
     expect(snap.source.pr?.number).toBe(7);
   });
 
+  test("export --guide keeps a chapter's Mermaid diagram (format version 5) and refuses any other kind", async () => {
+    writeFileSync(join(workDir, "guide.patch"), TWO_FILE_PATCH);
+    const diagram = { kind: "mermaid", source: "flowchart LR\n  a --> b" };
+    writeFileSync(join(workDir, "guide.json"), JSON.stringify({ ...AUTHORED, sections: [{ ...AUTHORED.sections[0], diagram }] }));
+    const res = await runGuideCli(["export", "--guide", "guide.json", "--patch", "guide.patch", "--out", "-"], {}, workDir);
+    expect(res.code).toBe(0);
+    const snap = embeddedSnapshot(res.stdout!);
+    expect(snap.version).toBe(5);
+    expect(snap.guide.sections[0].diagram).toEqual(diagram);
+    writeFileSync(join(workDir, "guide.json"), JSON.stringify({ ...AUTHORED, sections: [{ ...AUTHORED.sections[0], diagram: { kind: "html", source: "<b>x</b>" } }] }));
+    const html = await runGuideCli(["export", "--guide", "guide.json", "--patch", "guide.patch"], {}, workDir);
+    expect(html.code).toBe(1);
+    expect(html.stderr).toContain("sections[0].diagram");
+  });
+
   test("export --guide fails with actionable errors: unknown files (listing the patch's files), duplicates, bad shape, empty patch, usage", async () => {
     writeFileSync(join(workDir, "guide.patch"), TWO_FILE_PATCH);
     const write = (g: unknown) => writeFileSync(join(workDir, "guide.json"), JSON.stringify(g));
@@ -263,6 +280,30 @@ describe("plannotator guide", () => {
       const rows = await session({ url, headSha: "", label: "PR #7" }).listSaved();
       expect(rows.map((r) => r.label)).toEqual(["PR #7"]);
       expect(loadGuide("github.com__acme__widgets", res.stdout!.trim())?.prUrl).toBe(url);
+    });
+
+    // What regresses: the agent has to work out `review --guide <id>` (and
+    // the PR to review) itself, or the printed command opens another shelf.
+    test("import prints the command that opens the review on the saved guide, the PR's for a PR guide", async () => {
+      initRepo("git@github.com:acme/widgets.git");
+      writeFileSync(join(workDir, "guide.json"), JSON.stringify(AUTHORED));
+      writeFileSync(join(workDir, "guide.patch"), TWO_FILE_PATCH);
+      const prUrl = "https://github.com/acme/widgets/pull/7";
+      for (const [extra, pr] of [[[], null], [["--pr", prUrl], { url: prUrl, headSha: "", label: "PR #7" }]] as const) {
+        const res = await runGuideCli(["import", "--guide", "guide.json", "--patch", "guide.patch", ...extra], {}, workDir);
+        expect(res.code).toBe(0);
+        const id = res.stdout!.trim();
+        const line = res.stderr!.split("\n").find((l) => l.includes("plannotator review --guide"));
+        expect(line).toBeDefined();
+        const words = line!.slice(line!.indexOf("plannotator review ") + "plannotator review ".length).split(" ");
+        const args = parseReviewArgs(words);
+        expect(args.errors).toEqual([]);
+        expect(args.guide).toBe(id);
+        expect(args.prUrl).toBe(pr ? prUrl : undefined);
+        // The review that command opens finds the guide on its shelf.
+        const store = session(pr);
+        await assertReviewGuide(args.guide!, (jobId) => store.locateEnvelope(jobId));
+      }
     });
 
     test("import refuses --id (exit 2), an unknown PR URL and an invalid guide (exit 1), and saves nothing", async () => {
@@ -435,7 +476,7 @@ describe("plannotator guide", () => {
       const other = "https://github.com/acme/widgets/pull/999";
       const fromSnapshot = await runGuideCli(["import", "--snapshot", "snap.json", "--pr", other], {}, workDir);
       expect(fromSnapshot.code).toBe(1);
-      expect(fromSnapshot.stderr).toBe(`--pr ${other} is not the PR the guide names (source.pr.url ${FIXTURE_V1_PR.source.pr!.url}). Drop --pr, or fix source.pr in the guide.\n`);
+      expect(fromSnapshot.stderr).toBe(`--pr ${other} is not the PR the guide names, source.pr.url ${FIXTURE_V1_PR.source.pr!.url}\nDrop --pr, or fix source.pr in the guide.\n`);
 
       writeFileSync(join(workDir, "guide.json"), JSON.stringify({ ...AUTHORED, source: { pr: { url: "https://github.com/acme/widgets/pull/7" } } }));
       writeFileSync(join(workDir, "guide.patch"), TWO_FILE_PATCH);

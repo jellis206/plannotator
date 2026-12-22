@@ -25,7 +25,7 @@
  *    darker in light, the text keeps AA, and the key footer's keys work
  *    (approval "inbox-search-contrast", option B);
  *  - searched from a project, a result keeps the list on it; the same thread
- *    again replaces its entry; a stray msg= leaves the address;
+ *    again replaces its entry; a message alone finds its thread;
  *  - a phone: the list header's search icon opens a full-screen sheet with
  *    Cancel; a result opens the thread, and Back returns to the list.
  *
@@ -33,7 +33,7 @@
  * PNGs land in .local/proof/search/ (PLANNOTATOR_E2E_PROOF_DIR).
  */
 
-import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type Browser, type BrowserContext, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -64,7 +64,7 @@ const palette = (p: Page) => p.locator('dialog[data-search-palette]');
 const input = (p: Page) => palette(p).getByRole('combobox');
 
 async function openFromSidebar(p: Page): Promise<void> {
-  await p.locator('.ib-side .ib-sp-entry').first().click();
+  await p.locator('.ib-side [data-open-search]').first().click();
   await expect(palette(p)).toBeVisible();
   await expect(input(p)).toBeFocused();
 }
@@ -89,7 +89,7 @@ test.beforeAll(async ({ browser }: { browser: Browser }) => {
   rmSync(proofDir, { recursive: true, force: true });
   mkdirSync(proofDir, { recursive: true });
   const root = inboxScratch('plannotator-inbox-search-e2e-');
-  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_DATA_DIR: join(root, 'data'), PLANNOTATOR_BROWSER: NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0' };
+  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_RELAY_URL: 'http://127.0.0.1:9', PLANNOTATOR_DATA_DIR: join(root, 'data'), PLANNOTATOR_BROWSER: NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0' };
   const started = spawnSync(binary, ['inbox', '--background'], { env, encoding: 'utf8', timeout: 60_000 });
   expect(started.status, started.stderr).toBe(0);
   url = started.stdout.trim();
@@ -111,19 +111,13 @@ test.afterAll(async () => {
   }
 });
 
-test('the Search entry sits under the Tater mark; no key but the chord and / opens the palette', async () => {
+test('the Search icon sits on the heading row; no key but the chord and / opens the palette', async () => {
   await page.goto(url);
-  const entry = page.locator('.ib-side .ib-sp-entry');
-  // The keycap is drawn from its attribute (shortcuts/hint.tsx), so the entry's words are "Search".
-  await expect(entry).toHaveText('Search');
-  await expect(entry.locator('[data-shortcut-hint="inbox-search.openSearch"]')).toHaveAttribute('data-keycap', /^(⌘K|Ctrl K)$/);
+  const entry = page.locator('.ib-side .ib-brand [data-open-search]');
+  await expect(entry).toHaveAccessibleName('Search');
+  await expect(entry).toHaveAttribute('aria-keyshortcuts', /^(Meta|Control)\+K \/$/);
   await expect(entry).toHaveAttribute('aria-haspopup', 'dialog');
-  // Under the brand, above Inbox.
-  const brand = await page.locator('.ib-side .ib-brand').boundingBox();
-  const box = await entry.boundingBox();
-  const inbox = await page.locator('.ib-side .ib-nav').first().boundingBox();
-  expect(box!.y).toBeGreaterThan(brand!.y);
-  expect(box!.y).toBeLessThan(inbox!.y);
+  await expect(page.locator('.ib-side .ib-sp-entry')).toHaveCount(0);
   // The phone header's icon is not drawn on a desktop.
   await expect(page.locator('.ib-lhead .ib-lhead-search')).toBeHidden();
   // ⌘K / Ctrl+K (its own tests below) and / (approval "inbox-keyboard-shortcuts") open it; nothing else does.
@@ -212,7 +206,8 @@ async function projectOf(p: Page, threadId: string): Promise<string> {
   }, threadId);
 }
 
-test('searched from a project, a result keeps the list on that project; a result in the open thread replaces its entry; a stray msg= leaves the address', async () => {
+test('searched from a project, a result keeps the list on that project; a result in the open thread replaces its entry; a message alone finds its thread', async () => {
+  await page.goto(url);
   const projectId = await projectOf(page, world.threads.retry);
   await page.goto(`${url}#project=${projectId}`);
   await openFromSidebar(page);
@@ -237,9 +232,9 @@ test('searched from a project, a result keeps the list on that project; a result
   expect(await page.evaluate(() => history.length)).toBe(length);
   await page.goBack();
   await expect.poll(() => page.evaluate(() => window.location.hash)).toBe(`#project=${projectId}`);
-  // A msg= with no thread is dropped from the address.
+  // A msg= with no thread finds its own thread and preserves the project.
   await page.goto(`${url}#project=${projectId}&msg=${world.retryBudget}`);
-  await expect.poll(() => page.evaluate(() => window.location.hash)).toBe(`#project=${projectId}`);
+  await expect.poll(() => page.evaluate(() => window.location.hash)).toBe(`#project=${projectId}&thread=${world.threads.retry}`);
   // The next tests search from the whole Inbox.
   await page.goto(url);
 });
@@ -253,15 +248,16 @@ for (const platform of [
   { name: 'macOS', value: 'MacIntel', chord: 'Meta+K', other: 'Control+K', hint: '⌘K', shot: 'mac' },
   { name: 'Windows and Linux', value: 'Win32', chord: 'Control+K', other: 'Meta+K', hint: 'Ctrl K', shot: 'other' },
 ]) {
-  test(`${platform.name}: ${platform.chord} opens search from the reply box without eating typing; again goes back to the input; the entry shows ${platform.hint}`, async ({ browser }: { browser: Browser }) => {
+  test(`${platform.name}: ${platform.chord} opens search from the reply box without eating typing; again goes back to the input; the icon's tip shows ${platform.hint}`, async ({ browser }: { browser: Browser }) => {
     const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: 'light' });
     try {
       await ctx.addInitScript((value) => Object.defineProperty(Navigator.prototype, 'platform', { get: () => value, configurable: true }), platform.value);
       const p = await ctx.newPage();
       await p.goto(`${url}#thread=${world.threads.retry}`);
-      const hint = p.locator('.ib-side .ib-sp-entry [data-shortcut-hint="inbox-search.openSearch"]');
-      await expect(hint).toHaveAttribute('data-keycap', platform.hint);
-      await expect(p.locator('.ib-side .ib-sp-entry')).toHaveAttribute('aria-keyshortcuts', platform.value === 'MacIntel' ? 'Meta+K /' : 'Control+K /');
+      await p.locator('.ib-side [data-open-search]').hover();
+      const hint = p.locator('[data-pn-tooltip] [data-shortcut-hint="inbox-search.openSearch"], [role="tooltip"] [data-shortcut-hint="inbox-search.openSearch"]').first();
+      await expect(hint).toHaveText(platform.hint.replace(' ', ''));
+      await expect(p.locator('.ib-side [data-open-search]')).toHaveAttribute('aria-keyshortcuts', platform.value === 'MacIntel' ? 'Meta+K /' : 'Control+K /');
       await p.locator('.ib-side').screenshot({ path: join(proofDir, `30-sidebar-hint-${platform.shot}-light.png`) });
       await p.emulateMedia({ colorScheme: 'dark' });
       await p.waitForTimeout(250);
@@ -308,7 +304,7 @@ test('recent searches come back on the next open, and Clear forgets them', async
   await expect(palette(page).locator('[data-recent-search]')).toHaveCount(0);
   await page.keyboard.press('Escape');
   await expect(palette(page)).toBeHidden();
-  await expect(page.locator('.ib-side .ib-sp-entry')).toBeFocused();
+  await expect(page.locator('.ib-side [data-open-search]')).toBeFocused();
 });
 
 test('filters: a chip menu by keyboard, Escape closes the menu before the palette, archived results labelled', async () => {
@@ -320,7 +316,9 @@ test('filters: a chip menu by keyboard, Escape closes the menu before the palett
   // The open thread of the same quality ranks above the archived one.
   const order = await palette(page).locator('[data-search-group="threads"] [data-result]').evaluateAll((r) => r.map((x) => x.getAttribute('data-result-id')));
   expect(order.indexOf(world.threads.cliPagination)).toBeLessThan(order.indexOf(world.threads.pagination));
-  // Tab reaches the chips (Type, Project, then Status); the Status menu opens; arrows and Enter pick Archived.
+  // Tab reaches the order beside the search box (there are words), then the chips (Type, Project, then Status); the Status menu opens; arrows and Enter pick Archived.
+  await page.keyboard.press('Tab');
+  await expect(palette(page).locator('[data-search-sort] input[type="radio"]:checked')).toBeFocused();
   await page.keyboard.press('Tab');
   await page.keyboard.press('Tab');
   await page.keyboard.press('Tab');
@@ -354,7 +352,7 @@ test('filters: a chip menu by keyboard, Escape closes the menu before the palett
   await expect(palette(page).locator('[data-result="message"]').first()).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(palette(page)).toBeHidden();
-  await expect(page.locator('.ib-side .ib-sp-entry')).toBeFocused();
+  await expect(page.locator('.ib-side [data-open-search]')).toBeFocused();
 });
 
 test('a message and a file draw their thread’s chip; every second line keeps its time', async () => {
@@ -418,16 +416,14 @@ test('long, right-to-left and CJK text stays inside the palette', async () => {
     return { list: list.scrollWidth - list.clientWidth, rows: rows.filter((r) => r.scrollWidth > r.clientWidth + 1).length };
   });
   expect(overflow).toEqual({ list: 0, rows: 0 });
-  // The truncating line carries dir="auto"; its full text is a component tooltip while cut, never a native title.
+  // The first line carries dir="auto" and no native title.
   const arabic = palette(page).locator(`[data-result="thread"][data-result-id="${world.threads.arabic}"] .ib-sp-p`);
   await expect(arabic).toHaveAttribute('dir', 'auto');
   await expect(arabic).not.toHaveAttribute('title', /./);
-  // Cut it (a narrow box, as on a phone): hovered, the component tooltip holds the whole right-to-left text.
+  // In a narrow box (as on a phone) the words wrap whole, never cut (the owner, 2026-11-06: show why it matched).
   await arabic.evaluate((el) => ((el as HTMLElement).style.maxWidth = '140px'));
-  expect(await arabic.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
-  await arabic.hover();
-  await expect(palette(page).locator('[data-side].bg-popover')).toHaveText('تقرير أخطاء الدفع بعد آخر deploy على الخادم الثاني');
-  await page.mouse.move(1, 1);
+  expect(await arabic.evaluate((el) => ({ cut: el.scrollWidth > el.clientWidth + 1, lines: Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)) > 1 }))).toEqual({ cut: false, lines: true });
+  await expect(arabic).toHaveText('تقرير أخطاء الدفع بعد آخر deploy على الخادم الثاني');
   await arabic.evaluate((el) => ((el as HTMLElement).style.maxWidth = ''));
   await shot(page, '09-stress-long-rtl');
 });
@@ -445,26 +441,20 @@ test('⌘/Ctrl+Enter opens the result in a new tab and keeps the palette open', 
   expect(errors).toEqual([]);
 });
 
-/** The box of the palette's first named thread chip, and of a plain `.ib-key` mounted in the Inbox outside the palette, as the rest of the Inbox draws it (border, corners, fill, padding, face). */
-async function chipBoxes(p: Page): Promise<{ search: string | null; list: string | null; boxed: boolean }> {
+/** The look of the palette's first named thread chip (border, corners, fill, padding, face), and whether it is drawn as a box. */
+async function chipBoxes(p: Page): Promise<{ search: string | null; boxed: boolean }> {
   return p.evaluate(() => {
     const box = (el: Element | null | undefined) => {
       if (!el) return null;
       const s = getComputedStyle(el);
       return [s.borderTopWidth, s.borderTopStyle, s.borderTopColor, s.borderTopLeftRadius, s.backgroundColor, s.paddingLeft, s.fontFamily].join(' | ');
     };
-    const ref = document.createElement('span');
-    ref.className = 'ib-key';
-    ref.textContent = 'ref';
-    document.querySelector('.pn-inbox')!.append(ref);
-    const list = box(ref);
-    ref.remove();
     const chip = document.querySelector('dialog.ib-sp .ib-sp-tl .ib-key[data-result-thread="name"]');
     // Drawn as a box: padded, and filled or outlined (the default style fills it; others outline it).
     const clear = (c: string) => c === 'transparent' || /\/ 0\)$|, 0\)$/.test(c);
     const s = chip ? getComputedStyle(chip) : null;
     const boxed = Boolean(s && parseFloat(s.paddingLeft) > 0 && (!clear(s.backgroundColor) || (parseFloat(s.borderTopWidth) > 0 && s.borderTopStyle !== 'none' && !clear(s.borderTopColor))));
-    return { search: box(chip), list, boxed };
+    return { search: box(chip), boxed };
   });
 }
 
@@ -506,23 +496,31 @@ test('every result starts with its mark; the selected row stands apart from the 
   await answered(page, 'retry');
   const rows = palette(page).locator('[role="option"][data-result]');
   await expect(rows.first()).toBeVisible();
-  // Each result's first child is its mark, drawn (a visible icon), and hidden from a screen reader.
+  // Each result's first child is its mark, drawn (a visible icon), and silent to a screen reader: an agent's mark is
+  // open to one for its place's label ("On boat"), and these agents have no place.
   const marks = await rows.evaluateAll((all) =>
     all.map((row) => {
       const mark = row.firstElementChild as HTMLElement;
       const box = mark.querySelector('svg, img')?.getBoundingClientRect();
-      return { type: row.getAttribute('data-result'), id: row.getAttribute('data-result-id'), isMark: mark.classList.contains('ib-sp-mark'), mark: mark.getAttribute('data-row-mark'), hidden: mark.getAttribute('aria-hidden'), drawn: Boolean(box && box.width >= 14 && box.height >= 14) };
+      return { type: row.getAttribute('data-result'), id: row.getAttribute('data-result-id'), isMark: mark.classList.contains('ib-sp-mark'), mark: mark.getAttribute('data-row-mark'), silent: mark.getAttribute('aria-hidden') === 'true' || (mark.textContent === '' && mark.querySelector('[aria-label], title, img[alt]:not([alt=""])') === null), drawn: Boolean(box && box.width >= 14 && box.height >= 14) };
     }),
   );
   expect(marks.length).toBeGreaterThan(3);
-  for (const m of marks) expect(m, JSON.stringify(m)).toMatchObject({ isMark: true, hidden: 'true', drawn: true });
+  for (const m of marks) expect(m, JSON.stringify(m)).toMatchObject({ isMark: true, silent: true, drawn: true });
   const want: Record<string, string> = { thread: 'comment', file: 'doc', guide: 'book', project: 'folder' };
   for (const m of marks.filter((r) => r.type !== 'message')) expect(m.mark).toBe(want[m.type!]);
   expect(new Set(marks.map((m) => m.type))).toEqual(new Set(['thread', 'message', 'file']));
   // A message shows its writer's mark: Claude Code's for Claude Code, the person's outline for a reply.
   const byWriter = await palette(page)
     .locator('[data-result="message"]')
-    .evaluateAll((all) => all.map((r) => [r.querySelector('.ib-sp-tl .ib-sp-lead')!.textContent, r.querySelector('.ib-sp-mark')!.getAttribute('data-row-mark')]));
+    .evaluateAll((all) =>
+      all.map((r) => {
+        // The writer's words, without the "·" and the screen reader's ", " the part holds after them.
+        const lead = r.querySelector('.ib-sp-tl .ib-sp-lead')!.cloneNode(true) as HTMLElement;
+        lead.querySelectorAll('.ib-sp-sep, .ib-sr').forEach((el) => el.remove());
+        return [lead.textContent, r.querySelector('.ib-sp-mark')!.getAttribute('data-row-mark')];
+      }),
+    );
   const hostOf: Record<string, string> = { 'Claude Code': 'agent:claude-code', Pi: 'agent:pi', OpenCode: 'agent:opencode', You: 'user' };
   expect(byWriter.map(([who]) => who)).toEqual(expect.arrayContaining(['Claude Code', 'You']));
   for (const [who, mark] of byWriter) expect(mark, who!).toBe(hostOf[who!]);
@@ -569,10 +567,10 @@ test('every result starts with its mark; the selected row stands apart from the 
     ] as const) {
       expect((await contrastOf(page, fg, look.selectedBg, look.panel)).ratio, `${scheme} ${name}`).toBeGreaterThanOrEqual(4.5);
     }
-    // The thread's name keeps the chip form, the box the rest of the Inbox draws (owner request 2026-10-16), in each theme.
+    // The thread's name is plain words in the row's face, no box (approval "inbox-search-calm"), in each theme.
     const chip = await chipBoxes(page);
-    expect(chip.boxed, `${scheme}: the thread chip is drawn as a box`).toBe(true);
-    expect(chip.search, `${scheme}: the thread chip is the Inbox's chip`).toBe(chip.list);
+    expect(chip.search, `${scheme}: the thread chip is in the row`).not.toBeNull();
+    expect(chip.boxed, `${scheme}: the thread chip is plain words, no box`).toBe(false);
     await page.screenshot({ path: join(proofDir, `10-marks-${scheme}.png`) });
   }
   await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'no-preference' });
@@ -643,12 +641,12 @@ test('a phone: the list header opens a full-screen sheet; a result opens the thr
     await expect(relayRow.locator('[data-result-time]')).toHaveCount(0);
     await expect(relayRow.locator('.ib-sp-tl .ib-sp-at')).toBeVisible();
     await expect(palette(p).locator('[data-search-keys]')).toHaveCount(0);
-    // A phone draws the thread chip with the Inbox's box too.
+    // A phone draws the thread chip as plain words too.
     await input(p).fill('retry');
     await answered(p, 'retry');
     const chip = await chipBoxes(p);
-    expect(chip.boxed, 'phone: the thread chip is drawn as a box').toBe(true);
-    expect(chip.search, "phone: the thread chip is the Inbox's chip").toBe(chip.list);
+    expect(chip.search, 'phone: the thread chip is in the row').not.toBeNull();
+    expect(chip.boxed, 'phone: the thread chip is plain words, no box').toBe(false);
     await input(p).fill('rate lim');
     await settled(p);
     await shot(p, '22-phone-typing');
@@ -662,16 +660,14 @@ test('a phone: the list header opens a full-screen sheet; a result opens the thr
     await icon.tap();
     await palette(p).locator('[data-search-cancel]').tap();
     await expect(palette(p)).toBeHidden();
-    // The sidebar sheet's Search entry: the sheet closes and the search sheet opens.
+    // The sidebar sheet holds no Search entry on a phone (approval "inbox-phone-sidebar-sheet"): the header's icon is the way in.
     await p.locator('.ib-lhead .ib-sb-trigger').tap();
-    const sheetEntry = p.locator('.ib-sp-entry').filter({ visible: true });
-    await expect(sheetEntry).toBeVisible();
-    await shot(p, '24-phone-sidebar-entry', ['light']);
-    await sheetEntry.tap();
-    await expect(palette(p)).toBeVisible();
-    await expect(sheetEntry).toBeHidden();
-    await palette(p).locator('[data-search-cancel]').tap();
-    await expect(palette(p)).toBeHidden();
+    const sheet = p.locator('.ib-sb-sheet');
+    await expect(sheet.locator('[data-inbox-nav]')).toBeVisible();
+    await expect(sheet.locator('.ib-sp-entry, [data-open-search], [data-open-compose]')).toHaveCount(0);
+    await shot(p, '24-phone-sidebar-no-entry', ['light']);
+    await sheet.locator('[data-sheet-close]').tap();
+    await expect(sheet).toHaveCount(0);
   } finally {
     await phone.close();
   }

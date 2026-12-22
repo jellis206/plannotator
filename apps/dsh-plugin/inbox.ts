@@ -51,7 +51,9 @@ import {
   InboxWake,
   type InboxWakeTarget,
 } from "../../packages/shared/inbox/agent-link";
-import { inboxAgentTool, type InboxReplyCommand, type InboxToolInfo } from "../../packages/shared/inbox/connection";
+import { isInboxTurnedOn } from "../../packages/shared/inbox/turned-on";
+import { readInboxStartOff } from "../../packages/shared/inbox/session-start-off";
+import { inboxAgentTool, inboxAgentWords, type InboxReplyCommand, type InboxToolInfo } from "../../packages/shared/inbox/connection";
 import { createUserMessage, sessionCwd, type DshContext, type DshUserMessage } from "./plan-review";
 
 export const DSH_INBOX_HOST = "dsh";
@@ -111,7 +113,7 @@ export interface DshToolDefinition {
 
 /** The Cordis context as the Inbox connection uses it: listeners for the agent events, and services by name. */
 export interface DshInboxContext extends Pick<DshContext, "get" | "effect" | "logger"> {
-  on(event: string, listener: (payload: any) => unknown): unknown;
+  on(event: string, listener: (...args: any[]) => unknown): unknown;
   /** Cordis: run `callback` in a child context once every named service is active, again when one is replaced. */
   inject?(deps: string[], callback: (ctx: DshInboxContext) => unknown): unknown;
 }
@@ -156,6 +158,14 @@ function service<T>(ctx: DshInboxContext, name: string): T | undefined {
   } catch {
     return undefined;
   }
+}
+
+function textOf(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((block): block is { type: "text"; text: string } => block?.type === "text" && typeof block.text === "string")
+    .map((block) => block.text)
+    .join("\n");
 }
 
 /** `ctx.agents`, when it is there and can look an agent up. */
@@ -238,7 +248,9 @@ export async function setupDshInbox(ctx: DshInboxContext, deps: DshInboxDeps = {
   if (typeof profile?.name === "string" && DSH_NO_WAKE_PROFILES.includes(profile.name)) return null;
   if (!resolveInboxTool(loadConfig(), env, DSH_INBOX_HOST)) return null;
   const dataDir = deps.dataDir ?? getPlannotatorDataDir();
-  if (!existsSync(inboxRegistryFileOf(dataDir))) return null;
+  // Only once the person turned the Inbox on here (turned-on.ts).
+  if (!existsSync(inboxRegistryFileOf(dataDir)) || !isInboxTurnedOn(dataDir, env)) return null;
+  readInboxStartOff(env);
   const agents = agentsServiceOf(ctx);
   if (!agents || typeof ctx.on !== "function") {
     warn("plannotator: this DSH has no agents service; the Plannotator Inbox connection is off");
@@ -364,10 +376,13 @@ export async function setupDshInbox(ctx: DshInboxContext, deps: DshInboxDeps = {
     return wake;
   };
 
+  /** Each session's text of its turn's latest model step, by session id (the agent's id). */
+  const lastWords = new Map<string, string>();
   const forget = (agent: DshInboxAgent | undefined) => {
     if (!agent || typeof agent.id !== "string") return;
     wakes.get(agent.id)?.dispose();
     wakes.delete(agent.id);
+    lastWords.delete(agent.id);
   };
 
   ctx.on("agent/created", (payload: { agent?: DshInboxAgent }) => {
@@ -404,6 +419,17 @@ export async function setupDshInbox(ctx: DshInboxContext, deps: DshInboxDeps = {
     wake?.onForeignPrompt();
     if (payload?.message?.source?.kind === "user") wake?.touch();
   });
+  ctx.on("session/event", (session: { id?: unknown } | undefined, event: { type?: unknown; data?: any } | undefined) => {
+    const id = session?.id;
+    if (typeof id !== "string" || !wakes.has(id)) return;
+    if (event?.type === "turn/start") lastWords.delete(id);
+    else if (event?.type === "assistant/message") lastWords.set(id, textOf(event.data?.message?.content));
+    else if (event?.type === "turn/end") {
+      const words = lastWords.get(id);
+      lastWords.delete(id);
+      if (words && event.data?.reason?.kind === "completed") wakes.get(id)?.turnWords(words);
+    }
+  });
   try {
     for (const agent of agents.list?.() ?? []) watch(agent);
   } catch {
@@ -411,7 +437,7 @@ export async function setupDshInbox(ctx: DshInboxContext, deps: DshInboxDeps = {
   }
 
   const toolsService = service<DshToolsService>(ctx, "tools");
-  const spec = inboxAgentTool(connection.tools);
+  const spec = inboxAgentTool(connection.tools, { words: inboxAgentWords(loadConfig()) });
   if (spec && typeof toolsService?.register === "function") {
     try {
       toolsService.register({

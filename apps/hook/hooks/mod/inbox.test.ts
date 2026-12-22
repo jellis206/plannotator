@@ -12,11 +12,15 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { inboxAckLine, inboxAgentTool, inboxSentNowFollowUpText, INBOX_MESSAGE_INSTRUCTION, INBOX_NAME_THREAD_LINE, INBOX_NEW_THREAD_INSTRUCTION, INBOX_TOOL_ACTIONS, INBOX_WAKE_INSTRUCTION, INBOX_TAGGED_INSTRUCTION, inboxAlsoTaggedLine, inboxRedirectedLine, inboxTaggedLine, inboxWakeText, mcpAnswerOf } from './inbox-contract'
-import { CLAUDE_INBOX_TOOL_NAME, ClaudeSession } from './testing/claude-session'
+import { INBOX_STILL_OPEN_LINE } from '../../../../packages/core/inbox-questions'
+import { inboxAckLine, inboxAgentTool, inboxSentNowFollowUpText, INBOX_MESSAGE_INSTRUCTION, INBOX_NAME_THREAD_LINE, INBOX_NEW_THREAD_INSTRUCTION, INBOX_TOOL_ACTIONS, INBOX_WAKE_CLOSING_LINE, INBOX_WAKE_INSTRUCTION, INBOX_TAGGED_INSTRUCTION, inboxAlsoTaggedLine, inboxRedirectedLine, inboxTaggedLine, inboxWakeText, mcpAnswerOf } from './inbox-contract'
+import { ClaudeSession } from './testing/claude-session'
 import { removeStubbedHtml, stubBuiltHtml } from '../../../../tests/helpers/inbox-world'
-import { inboxEntryOf, isAlive, mustSignalInbox, stopProvenInboxes } from '../../../../tests/helpers/inbox-process'
+import { stubbedAgentClis } from '../../../../tests/helpers/agent-cli-guard'
+import { inboxEntryOf, isAlive, mustSignalInbox, stopInboxesUnder, stopInboxesUnderWhenGone, stopProvenInboxes } from '../../../../tests/helpers/inbox-process'
 import { INBOX_DISCOVER_TIMEOUT_MS, STORE_INBOX_TOOLS } from './inbox'
+import { realProcessTimeout } from '../../../../tests/helpers/real-process-timeout';
+realProcessTimeout();
 
 const entry = resolve(import.meta.dir, '../../server/index.ts')
 const binary = process.env.PLANNOTATOR_INBOX_TEST_BINARY
@@ -33,14 +37,28 @@ afterAll(() => {
   removeStubbedHtml(stubs)
 })
 afterEach(async () => {
-  for (const session of sessions.splice(0)) session.quit()
-  for (const root of roots.splice(0)) {
-    // Only an Inbox proven to be the one this world started (tests/helpers/inbox-process.ts).
-    const entry = inboxEntryOf(join(root, 'home', '.plannotator'))
-    if (entry) await stopProvenInboxes([{ entry, root }], { signal: 'SIGKILL' })
-    rmSync(root, { recursive: true, force: true })
+  try {
+    for (const session of sessions.splice(0)) {
+      try {
+        session.quit()
+      } catch {
+        // The world's Inbox is stopped below either way.
+      }
+    }
+  } finally {
+    for (const root of roots.splice(0)) {
+      // Only an Inbox proven to be the one this world started (tests/helpers/inbox-process.ts).
+      const entry = inboxEntryOf(join(root, 'home', '.plannotator'))
+      if (entry) await stopProvenInboxes([{ entry, root }], { signal: 'SIGKILL' })
+      // And any the registry does not name now: one the mod's tool call was still starting
+      // (`plannotator inbox --background` from `$.process.run`, which quit() does not end), or one it replaced.
+      await stopInboxesUnder(root)
+      rmSync(root, { recursive: true, force: true })
+    }
   }
-})
+}, 30_000)
+// After the cleanup hooks: a stub's failure stops the hooks registered behind it.
+const agents = stubbedAgentClis()
 
 /** SIGKILL the world's Inbox, once proven to be the one it started, and wait for it to die. */
 async function killInbox(w: World): Promise<number> {
@@ -62,6 +80,8 @@ interface World {
 function world(name: string): World {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'plannotator-inbox-mod-')))
   roots.push(root)
+  // Its Inboxes run detached, in their own session: if this runner is killed before afterEach, they are stopped then.
+  stopInboxesUnderWhenGone(root)
   const home = join(root, 'home')
   const dataDir = join(home, '.plannotator')
   const project = join(root, 'refund-service')
@@ -88,9 +108,11 @@ function world(name: string): World {
     browserMarker,
     store: new Map(),
     env: {
-      PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+      ...agents.env,
+      PATH: `${bin}:${agents.env.PATH}`,
       HOME: home,
       TMPDIR: tmpdir(),
+      PLANNOTATOR_RELAY_URL: 'http://127.0.0.1:9',
       PLANNOTATOR_DATA_DIR: dataDir,
       PLANNOTATOR_BROWSER: browser,
     },
@@ -162,6 +184,20 @@ async function personSends(w: World, messageId: string, words: string): Promise<
   return reply.id
 }
 
+/** A wake without what the Inbox's context adds to an older Inbox's wake: the thread line back to its id, no Replying to. */
+const withoutContext = (text: string) =>
+  text
+    .split('\n')
+    .filter((line) => !line.startsWith('[Replying to '))
+    .map((line) => line.replace(/^\[Thread (msg_[0-9A-Za-z]+):.*\]$/, '[Thread $1]'))
+    .join('\n')
+/** A reply's stored body as the wake carries it: without the still-open sentence the details line replaces. */
+const bodyInWake = (body: string) =>
+  body
+    .split('\n\n')
+    .filter((part) => !INBOX_STILL_OPEN_LINE.test(part))
+    .join('\n\n')
+
 const QUESTION = [
   'The refund webhook retries forever on a 409.',
   '',
@@ -178,7 +214,7 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
     const w = world('01-registry-and-tool-list')
     const silent = await open(w, 'session-silent')
     // Before this computer ever ran the Inbox: the list bundled with the mod (pinned to a real Inbox by inbox-default-tools.test.ts).
-    expect(silent.inboxTools?.map((tool) => tool.name)).toEqual(INBOX_TOOL_ACTIONS.filter((name) => name !== 'card' && name !== 'steps'))
+    expect(silent.inboxTools?.map((tool) => tool.name)).toEqual(INBOX_TOOL_ACTIONS.filter((name) => name !== 'card' && name !== 'routine'))
     expect(silent.mod.inbox).not.toBeNull()
     await Bun.sleep(2_500)
     expect(silent.host.fetches).toEqual([])
@@ -244,19 +280,23 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
     const session = await open(w, 'session-long')
     const first = await send(session, w, `Round 1: the queue drains in order.\n\n${QUESTION}`)
     let last = first.message_id
+    const own = [first.message_id]
     for (let round = 2; round <= 20; round++) {
       const reply = await personSends(w, last, `Round ${round - 1}: go ahead.`)
       const answer = await session.callInbox({ action: 'send_message', reply_to: reply, body: `Round ${round}: the queue drains in order.${round === 13 ? ' The flamingo budget is set.' : ''}` }, w.project)
       if ('deny' in answer) throw new Error(answer.deny)
       last = JSON.parse(answer.text.slice(answer.text.indexOf('{'))).message_id
+      own.push(last)
     }
     const read = await session.callInbox({ action: 'read_thread', thread_id: first.thread_id }, w.project)
     if ('deny' in read) throw new Error(read.deny)
     expect(read.text.split('\n')[0]).toStartWith(`Thread ${first.thread_id} (What should the worker do on a Stripe 409?): 39 messages, 19 from the person.`)
     // The transcript is complete: the connection hands it over without the JSON.
     expect(read.text).not.toContain('{"thread"')
-    expect(read.text).toContain(`- ${first.message_id} · Claude Code · `)
-    expect(read.text).toContain(`Q1 `)
+    // The session reads its own messages marked as its own (core's read_thread "you"), here one of its one-line messages.
+    expect(read.text).toContain(`- ${own[9]} · Claude Code (you) · `)
+    expect(read.text).toContain(`- ${first.message_id}/`)
+    expect(read.text).toContain(`(Q1) open: What should the worker do on a Stripe 409?`)
     expect(read.text).toMatch(/\nCursor \d+: read_thread after: \d+ returns only what is new since this read\.$/)
     expect(Buffer.byteLength(read.text)).toBeLessThan(12_000)
     const found = await session.callInbox({ action: 'search', query: 'flamingo' }, w.project)
@@ -270,6 +310,8 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
     const w = world('03-send-wakes-the-session')
     startInbox(w)
     const session = await open(w, 'session-wake')
+    // The wake turn runs until ended here: a turn that ends having sent nothing posts its last words in the thread (#5925).
+    session.holdPluginTurns = true
     const asked = await send(session, w, QUESTION)
     const words = 'Retry with the same key.\n\nAnd log the 409 body so we can see why.'
     const replyId = await personSends(w, asked.message_id, words)
@@ -283,11 +325,12 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
     expect(lines[0]).toBe(`Plannotator Inbox: a reply (${replyId})`)
     expect(lines[1]).toBe(INBOX_WAKE_INSTRUCTION)
     const reply = (await thread(w, asked.thread_id)).messages.find((m) => m.id === replyId)!
-    expect(text).toBe(inboxWakeText({ id: replyId, thread_id: asked.thread_id, subject: null, body: reply.body }, CLAUDE_INBOX_TOOL_NAME))
-    // The closing line names the thread and the tool by the full name the engine registered.
-    expect(lines.at(-1)).toBe(`[thread ${asked.thread_id} · more: mcp__plannotator__plannotator_inbox read_thread · how it works: plannotator inbox --help]`)
+    expect(withoutContext(text)).toBe(inboxWakeText({ id: replyId, thread_id: asked.thread_id, subject: null, body: bodyInWake(reply.body) }))
+    // The details line names the thread; the closing line ends the wake.
+    expect(lines[2]).toBe(`[Thread ${asked.thread_id}: 2 messages, 1 question open, don't re-ask it; if the reply answers it, use answered_in_reply. If your work changed it (new pictures, choices or words), ask the new version and put the old one's id in supersedes, so its card closes. Your last message was just now]`)
+    expect(lines.at(-1)).toBe(INBOX_WAKE_CLOSING_LINE)
     // The body sits whole above the closing line, after the first lines.
-    expect(text.endsWith(`\n\n${reply.body}\n\n${lines.at(-1)}`)).toBe(true)
+    expect(text.endsWith(`\n\n${bodyInWake(reply.body)}\n\n${lines.at(-1)}`)).toBe(true)
     expect(text).toContain(words)
     w.proof(`turn.start ${turn.id}:\n${turn.text}\n`)
 
@@ -298,7 +341,9 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
     expect(row?.sent?.checked_at).toBe(delivered.at)
     w.proof(`thread shows: Delivered to Claude Code, ${delivered.at} (reply.delivery ${JSON.stringify(delivered)})`)
 
-    await send(session, w, 'Done: retries reuse the key and the 409 body is logged.')
+    const done = await session.callInbox({ action: 'send_message', body: 'Done: retries reuse the key and the 409 body is logged.', reply_to: replyId }, w.project)
+    if ('deny' in done) throw new Error(done.deny)
+    session.endTurn()
     const after = await thread(w, asked.thread_id)
     expect(after.messages.at(-1)?.author).toMatchObject({ kind: 'agent', session: 'session-wake' })
     w.proof('thread shows: Replied (the asking session wrote after the delivered reply)')
@@ -310,6 +355,8 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
     const w = world('12-looks-good-wakes-the-session')
     startInbox(w)
     const session = await open(w, 'session-ack')
+    // The wake turn runs until ended here: a turn that ends having sent nothing posts its last words in the thread (#5925).
+    session.holdPluginTurns = true
     const sent = await send(session, w, 'Merged the refund fix. CI is green on main; nothing needs you here.')
     const { port } = registry(w)
     const health = (await (await fetch(`http://127.0.0.1:${port}/api/inbox/health`)).json()) as { serverSession: string }
@@ -335,8 +382,8 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
     const noteId = /\((msg_[0-9A-Z]+)\)$/.exec(lines[0]!)![1]!
     const subject = (await thread(w, sent.thread_id)).subject
     expect(lines[0]).toBe(`Plannotator Inbox: ${subject} (${noteId})`)
-    expect(lines[1]).toBe(`The person marked your message 👍 Looks good (${sent.message_id}). No reply needed unless you have a question.`)
-    expect(text).toBe(inboxWakeText({ id: noteId, thread_id: sent.thread_id, subject, body: lines[1]!, ack_of: sent.message_id }, CLAUDE_INBOX_TOOL_NAME))
+    expect(lines[1]).toBe(`The person reacted 👍 Looks good to your message (${sent.message_id}). Take it as a go.`)
+    expect(text).toBe(inboxWakeText({ id: noteId, thread_id: sent.thread_id, subject, body: lines[1]!, ack_of: sent.message_id }))
     w.proof(`turn.start ${turn.id}:\n${turn.text}\n`)
 
     const ack = await waitFor('the delivered 👍', async () => {
@@ -345,6 +392,7 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
     })
     // The note that carried it is not a message of the thread.
     expect((await thread(w, sent.thread_id)).messages.map((m) => m.id)).toEqual([sent.message_id])
+    session.endTurn()
     w.proof(`thread shows: 👍 Looks good · Delivered to Claude Code, ${ack.delivered_at}`)
     await Bun.sleep(2_500)
     expect(session.host.submits).toHaveLength(1)
@@ -445,6 +493,8 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
     const w = world('08-answer-after-wake')
     startInbox(w)
     const session = await open(w, 'session-answer')
+    // The wake turn runs until ended here: a turn that ends having sent nothing posts its last words in the thread (#5925).
+    session.holdPluginTurns = true
     const asked = await session.callInbox({ action: 'send_message', body: QUESTION, thread: 'refund-webhooks' }, w.project)
     if ('deny' in asked) throw new Error(asked.deny)
     const sent = JSON.parse(asked.text.slice(asked.text.indexOf('{'))) as { message_id: string; thread_id: string }
@@ -458,6 +508,7 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
     expect(wake.split('\n')[1]).toContain('reply_to set to the id in parentheses on the line above')
     const answer = await session.callInbox({ action: 'send_message', reply_to: header![1], body: 'Done: retries reuse the key.' }, w.project)
     if ('deny' in answer) throw new Error(answer.deny)
+    session.endTurn()
     const answered = JSON.parse(answer.text.slice(answer.text.indexOf('{'))) as { thread_id: string; new_thread: boolean }
     expect(answered.thread_id).toBe(sent.thread_id)
     expect(answered.new_thread).toBe(false)
@@ -516,6 +567,28 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
     expect(plainSent.attachments.map((a) => [a.name, a.kind])).toEqual([['minutes.md', 'markdown']])
     w.proof(`project_path "../refund-service" from ${notes} landed in ${w.project}; without it, also in ${w.project} (the session's folder), with notes/minutes.md attached`)
 
+    // Claude Code's guard (early-run.ts) refuses any process whose argv repeats a text of a call that has not run.
+    // A project_path is such a text. The mod checks it with `$.fs.stat` and doesn't start a process for it.
+    for (const given of ['../refund-service', w.project, '.']) {
+      session.host.onRun = (argv) => {
+        if (argv.includes(given)) throw new Error('plannotator: $.process.run: this repeats a Bash call that is not allowed; serve an allowed call at tool.run')
+      }
+      const guarded = await session.callInbox({ action: 'send_message', body: `Filed as ${given}.`, project_path: given }, given === '.' ? w.project : notes)
+      if ('deny' in guarded) throw new Error(guarded.deny)
+      const guardedSent = JSON.parse(guarded.text.slice(guarded.text.indexOf('{'))) as { thread_id: string }
+      expect((await thread(w, guardedSent.thread_id)).project.root, given).toBe(w.project)
+    }
+    session.host.onRun = () => undefined
+    w.proof(`behind the guard, project_path "../refund-service", "${w.project}" and "." all landed in ${w.project}`)
+
+    // An engine that will not look is reported as that, never as a missing folder.
+    session.host.onStat = () => {
+      throw new Error('plannotator: $.fs.stat: not allowed failed: DENIED')
+    }
+    const unchecked = await session.callInbox({ action: 'send_message', body: 'x', project_path: '../refund-service' }, notes)
+    expect('deny' in unchecked && unchecked.deny).toContain('could not check project_path ../refund-service')
+    session.host.onStat = () => undefined
+
     expect(await killInbox(w)).toBe(first.pid)
     for (const bad of ['../missing', join(w.project, 'replay.sh'), 'two\nlines']) {
       const refused = await session.callInbox({ action: 'send_message', body: 'x', project_path: bad }, notes)
@@ -557,6 +630,25 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
   // Plan step 8, record 5.x: New message. The failure this guards: the person
   // writes to a live session of the project and it never arrives, arrives
   // twice, or lands in a session the person did not pick.
+  test('a reply that waited through a turn says what the thread holds at delivery: once, with the fresher words', async () => {
+    const w = world('03a-waited-through-a-turn')
+    startInbox(w)
+    const session = await open(w, 'session-waits')
+    const update = await send(session, w, 'Run finished. The export now streams rows to the file.')
+    await session.startTurn('Refactor the webhook handler.')
+    const replyId = await personSends(w, update.message_id, 'Keep going.')
+    // The link polls while the turn runs, so it already holds the reply as the thread was then.
+    await Bun.sleep(3_000)
+    expect(session.host.submits).toEqual([])
+    const asked = await session.callInbox({ action: 'send_message', body: QUESTION, reply_to: update.message_id }, w.project)
+    expect('deny' in asked).toBe(false)
+    await session.endTurn('Done.')
+    await waitFor('the wake turn', () => session.turns.find((t) => t.text.includes(replyId)))
+    await Bun.sleep(3_000)
+    expect(session.host.submits).toHaveLength(1)
+    expect(session.host.submits[0]!.split('\n')[2]).toBe(`[Thread ${update.thread_id}: 3 messages, 1 question open, don't re-ask it; if the reply answers it, use answered_in_reply. If your work changed it (new pictures, choices or words), ask the new version and put the old one's id in supersedes, so its card closes. Your last message was just now]`)
+  }, 120_000)
+
   test('New message: the polls make both sessions of the project live (the writer first); the message reaches the picked session once, as a turn; a gone session is refused', async () => {
     const w = world('09-new-message')
     startInbox(w)
@@ -593,11 +685,11 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
 
     const turn = await waitFor('the New message turn', () => other.turns.find((t) => t.text.includes(message.id)))
     await Bun.sleep(3_000)
-    expect(other.host.submits).toEqual([inboxWakeText({ type: 'message', id: message.id, thread_id: asked.thread_id, subject: 'Run finished. The export now streams rows to the file.', body: words }, CLAUDE_INBOX_TOOL_NAME)])
+    expect(other.host.submits.map(withoutContext)).toEqual([inboxWakeText({ type: 'message', id: message.id, thread_id: asked.thread_id, subject: 'Run finished. The export now streams rows to the file.', body: words })])
     const lines = other.host.submits[0]!.split('\n')
     expect(lines[0]).toBe(`Plannotator Inbox: Run finished. The export now streams rows to the file. (${message.id})`)
     expect(lines[1]).toBe(INBOX_MESSAGE_INSTRUCTION)
-    expect(other.host.submits[0]!.endsWith(`\n\n${words}\n\n[thread ${asked.thread_id} · more: ${CLAUDE_INBOX_TOOL_NAME} read_thread · how it works: plannotator inbox --help]`)).toBe(true)
+    expect(other.host.submits[0]!.endsWith(`\n\n${words}\n\n${INBOX_WAKE_CLOSING_LINE}`)).toBe(true)
     expect(writer.host.submits).toEqual([])
     w.proof(`turn.start ${turn.id} in session-other:\n${turn.text}\n\nsession-writer submits: ${writer.host.submits.length}`)
 
@@ -651,8 +743,8 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
 
     const turn = await waitFor('the redirected reply turn', () => taker.turns.find((t) => t.text.includes(reply.id)))
     await Bun.sleep(3_000)
-    expect(taker.host.submits).toEqual([
-      inboxWakeText({ id: reply.id, subject: 'What should the worker do on a Stripe 409?', thread_id: asked.thread_id, body: reply.body, redirected_from: 'Claude Code' }, CLAUDE_INBOX_TOOL_NAME),
+    expect(taker.host.submits.map(withoutContext)).toEqual([
+      inboxWakeText({ id: reply.id, subject: 'What should the worker do on a Stripe 409?', thread_id: asked.thread_id, body: bodyInWake(reply.body), redirected_from: 'Claude Code' }),
     ])
     const lines = taker.host.submits[0]!.split('\n')
     expect(lines[1]).toBe(INBOX_WAKE_INSTRUCTION)
@@ -695,8 +787,8 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
     w.proof(`> the person tags session-tagged in the reply to session-owner\n${reply.body}\n`)
 
     const tagTurn = await waitFor('the tagged turn', () => tagged.turns.find((t) => t.text.includes(reply.id)))
-    expect(tagged.host.submits).toEqual([
-      inboxWakeText({ id: reply.id, subject: 'What should the worker do on a Stripe 409?', thread_id: asked.thread_id, body: reply.body, tagged: { owner: 'Claude Code' } }, CLAUDE_INBOX_TOOL_NAME),
+    expect(tagged.host.submits.map(withoutContext)).toEqual([
+      inboxWakeText({ id: reply.id, subject: 'What should the worker do on a Stripe 409?', thread_id: asked.thread_id, body: bodyInWake(reply.body), tagged: { owner: 'Claude Code' } }),
     ])
     const tagLines = tagged.host.submits[0]!.split('\n')
     expect(tagLines[1]).toBe(INBOX_TAGGED_INSTRUCTION)
@@ -710,8 +802,8 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
     await owner.endTurn('Done.')
     const ownerTurn = await waitFor('the owner turn', () => owner.turns.find((t) => t.text.includes(reply.id)))
     await Bun.sleep(3_000)
-    expect(owner.host.submits).toEqual([
-      inboxWakeText({ id: reply.id, subject: null, thread_id: asked.thread_id, body: reply.body, also_tagged: ['Claude Code'] }, CLAUDE_INBOX_TOOL_NAME),
+    expect(owner.host.submits.map(withoutContext)).toEqual([
+      inboxWakeText({ id: reply.id, subject: null, thread_id: asked.thread_id, body: bodyInWake(reply.body), also_tagged: ['Claude Code'] }),
     ])
     expect(owner.host.submits[0]!.split('\n')[2]).toBe(inboxAlsoTaggedLine(['Claude Code']))
     // Each woken once, no more.
@@ -731,6 +823,8 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
     const w = world('11-compose-new-thread')
     startInbox(w)
     const session = await open(w, 'session-compose')
+    // The wake turn runs until ended here: a turn that ends having sent nothing posts its last words in the thread (#5925).
+    session.holdPluginTurns = true
     const { port } = registry(w)
     // The mod's poll says where it works: listed under the project before it ever wrote.
     const listed = await waitFor('the session in the live list', async () => {
@@ -756,7 +850,7 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
     const turn = await waitFor('the new-thread turn', () => session.turns.find((t) => t.text.includes(message.id)))
     await Bun.sleep(3_000)
     // The thread's subject is its short name; the wake asks the session to name the thread (its chip).
-    expect(session.host.submits).toEqual([inboxWakeText({ type: 'message', new_thread: true, name_thread: true, id: message.id, subject: 'Idea: show which session wrote each thread', thread_id: message.thread_id, body: words }, CLAUDE_INBOX_TOOL_NAME)])
+    expect(session.host.submits).toEqual([inboxWakeText({ type: 'message', new_thread: true, name_thread: true, id: message.id, subject: 'Idea: show which session wrote each thread', thread_id: message.thread_id, body: words })])
     expect(session.host.submits[0]!.split('\n').slice(1, 3)).toEqual([INBOX_NEW_THREAD_INSTRUCTION, INBOX_NAME_THREAD_LINE])
     w.proof(`turn.start ${turn.id} in session-compose:\n${turn.text}\n`)
     const delivered = await waitFor('the delivery record', async () => (await thread(w, message.thread_id)).messages[0]?.delivery)
@@ -766,11 +860,12 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
     const answer = await session.callInbox({ action: 'send_message', body: "I'll add the chip after this fix.", reply_to: message.id, thread: 'Session chip' }, w.project)
     if ('deny' in answer) throw new Error(answer.deny)
     expect(JSON.stringify(answer)).toContain('Named this thread: Session chip.')
+    session.endTurn()
     const named = await thread(w, message.thread_id)
     expect(named.messages.map((m) => m.author.kind)).toEqual(['person', 'agent'])
     expect(named.thread_name).toBe('Session chip')
     w.proof(`> plannotator_inbox send_message reply_to ${message.id} thread "Session chip"\nthe thread's name: ${named.thread_name}`)
-    // A thread the person started is no session's default thread.
+    // Without reply_to, the session's next message starts its own thread.
     const own = await send(session, w, 'Unrelated: the export is done.')
     expect(own.thread_id).not.toBe(message.thread_id)
     w.proof('the answer with reply_to landed in the person\'s thread; the session\'s next message without reply_to started its own thread')
@@ -810,7 +905,7 @@ describe('Claude Code ↔ Plannotator Inbox (real Inbox, real processes)', () =>
     w.proof(`> the person presses Send now on ${replyId}`)
     const row = await waitFor('the row in the running turn', () => session.host.appended[0])
     const reply = (await thread(w, asked.thread_id)).messages.find((m) => m.id === replyId)!
-    expect(row).toBe(inboxWakeText({ id: replyId, thread_id: asked.thread_id, subject: null, body: reply.body }, CLAUDE_INBOX_TOOL_NAME))
+    expect(withoutContext(row)).toBe(inboxWakeText({ id: replyId, thread_id: asked.thread_id, subject: null, body: bodyInWake(reply.body) }))
     expect(session.host.notices).toHaveLength(1)
     expect(session.host.submits).toEqual([])
     w.proof(`$.session.append (user row, into the running turn):\n${row}\n`)

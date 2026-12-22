@@ -22,6 +22,8 @@ import { InboxStore } from "@plannotator/shared/inbox/store";
 import { INBOX_DEFAULT_TOOLS } from "../../apps/hook/hooks/mod/inbox-default-tools";
 import { startInboxServer, type InboxServer } from "./inbox";
 import { cleanInboxSessionLabel, createInboxLiveSessions } from "./inbox-sessions";
+import { inboxDir } from "@plannotator/shared/inbox/schema";
+import { createInboxSessionLabels, INBOX_SESSION_LABELS_KEPT } from "./inbox-session-labels";
 
 const roots: string[] = [];
 const servers: InboxServer[] = [];
@@ -114,6 +116,24 @@ describe("cleanInboxSessionLabel", () => {
     expect(cleanInboxSessionLabel(`${stripped(199)}\u{1F600}a`)).toBe("\u{1F600}");
     const emoji = "\u{1F600}".repeat(201);
     expect(cleanInboxSessionLabel(emoji)).toBe("\u{1F600}".repeat(60));
+  });
+
+  test("no cut splits a family emoji: the 60-character cap, the 200 code points read, the first UTF-16 cut", () => {
+    // One character of seven code points (eleven UTF-16 units): a code-point cut leaves a man or a ZWJ behind.
+    const family = "\u{1F468}‍\u{1F469}‍\u{1F467}‍\u{1F466}";
+    const graphemes = (text: string) => Array.from(new Intl.Segmenter("en", { granularity: "grapheme" }).segment(text), (s) => s.segment);
+    // The 60 cap: the family as the 59th, 60th and 61st character.
+    expect(cleanInboxSessionLabel(`${"a".repeat(58)}${family}bc`)).toBe(`${"a".repeat(58)}${family}b`);
+    expect(cleanInboxSessionLabel(`${"a".repeat(59)}${family}b`)).toBe(`${"a".repeat(59)}${family}`);
+    expect(cleanInboxSessionLabel(`${"a".repeat(60)}${family}`)).toBe("a".repeat(60));
+    // The 200 code points read: whole when it ends at 200, left out when it would cross it (never half of it).
+    const stripped = (count: number) => "‮".repeat(count);
+    expect(cleanInboxSessionLabel(`${stripped(193)}${family}a`)).toBe(family);
+    for (let count = 194; count <= 199; count += 1) expect(cleanInboxSessionLabel(`${stripped(count)}${family}a`)).toBeNull();
+    // The first cut at 400 UTF-16 units falls inside the 37th family: whole families only, as many as fit in 200 code points.
+    const cut = cleanInboxSessionLabel(family.repeat(40))!;
+    expect(cut).toBe(family.repeat(28));
+    expect(graphemes(cut).every((g) => g === family)).toBe(true);
   });
 
   test("the cap counts what is left after cleaning, and a cut never ends on a space", () => {
@@ -354,5 +374,68 @@ describe("the shared wake (Pi, OpenCode 2)", () => {
     await pollNow();
     expect(bodies).toHaveLength(1);
     expect(bodies[0]).not.toHaveProperty("label");
+  });
+});
+
+async function threads(server: InboxServer): Promise<{ session_labels: Record<string, string>; session_titles: Record<string, string> }> {
+  const response = await fetch(`${base(server)}/api/inbox/threads`);
+  expect(response.status).toBe(200);
+  return (await response.json()) as { session_labels: Record<string, string>; session_titles: Record<string, string> };
+}
+
+async function restartable() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "plannotator-inbox-label-restart-")));
+  roots.push(root);
+  const project = join(root, "ledger");
+  mkdirSync(project, { recursive: true });
+  return { project, dataDir: join(root, "data") };
+}
+
+describe("session labels across an Inbox restart (#3462)", () => {
+  test("an ended session keeps its label and title in the list after the Inbox restarts", async () => {
+    const { project, dataDir } = await restartable();
+    const first = await startInboxServer({ dataDir });
+    await poll(first, "ses_a", project, { label: "Fix login redirect" });
+    expect((await threads(first)).session_labels.ses_a).toBe("Fix login redirect");
+    first.stop();
+
+    const second = await startInboxServer({ dataDir });
+    servers.push(second);
+    expect((await threads(second)).session_labels.ses_a).toBe("Fix login redirect");
+  });
+
+  test("a live label after the restart wins over the persisted one, and replaces it on disk", async () => {
+    const { project, dataDir } = await restartable();
+    const first = await startInboxServer({ dataDir });
+    await poll(first, "ses_a", project, { label: "Old title" });
+    first.stop();
+
+    const second = await startInboxServer({ dataDir });
+    servers.push(second);
+    await poll(second, "ses_a", project, { label: "New title" });
+    expect((await threads(second)).session_labels.ses_a).toBe("New title");
+    expect(createInboxSessionLabels(inboxDir(dataDir)).labels().ses_a).toBe("New title");
+  });
+
+  test("a live session with no label after the restart does not get its old label back", async () => {
+    const { project, dataDir } = await restartable();
+    const first = await startInboxServer({ dataDir });
+    await poll(first, "ses_a", project, { label: "Old title" });
+    first.stop();
+
+    const second = await startInboxServer({ dataDir });
+    servers.push(second);
+    await poll(second, "ses_a", project, {});
+    expect((await threads(second)).session_labels.ses_a).toBeUndefined();
+  });
+
+  test("only the newest sessions are kept on disk", async () => {
+    const { dataDir } = await restartable();
+    const labels = createInboxSessionLabels(inboxDir(dataDir));
+    for (let i = 0; i < INBOX_SESSION_LABELS_KEPT + 5; i++) labels.note(`ses_${i}`, `Name ${i}`, null);
+    const kept = Object.keys(createInboxSessionLabels(inboxDir(dataDir)).labels());
+    expect(kept.length).toBe(INBOX_SESSION_LABELS_KEPT);
+    expect(kept).not.toContain("ses_4");
+    expect(kept).toContain("ses_5");
   });
 });

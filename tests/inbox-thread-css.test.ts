@@ -178,6 +178,11 @@ describe('the host gets the Inbox\'s cascade', () => {
     expect(rules.map(keyed)).toEqual(expected);
   });
 
+  test('a host page gets the cancel of ui\'s colour fade for everything inside .pn-inbox', () => {
+    // inbox.css's `:where(.pn-inbox) *` has to ship as written: a hover in a thread lands at once in a host too.
+    expect(rules.filter(({ selector }) => selector === ':where(.pn-inbox) *').map(({ body }) => body)).toContain('transition-property:none');
+  });
+
   test('only a rule that ends on the page itself is dropped', () => {
     expect(generated.dropped.map(({ selector }) => selector).sort()).toEqual(
       ['#root', ':root[data-ib-keyboard-pin]:has(.pn-inbox)', 'body', 'body:has(.pn-inbox)', 'html', 'html:has(.pn-inbox)'].sort(),
@@ -301,5 +306,19 @@ describe('the generator, on what the source could grow', () => {
     ['an unclosed block', '.ib-a { color: red;'],
   ])('%s fails the build', (_name, css) => {
     expect(() => renderInboxThreadCss(css)).toThrow();
+  });
+});
+
+describe('a compound that is only an attribute', () => {
+  const cssOf = (selector: string) => renderInboxThreadCss(`${selector} { color: red; }`);
+
+  test('a combinator after it scopes, as after any other compound', () => {
+    expect(cssOf('[data-a] [data-b] > svg').css).toBe(':where(.pn-inbox) [data-a] [data-b] > svg { color: red; }\n');
+  });
+
+  test('after the page\'s element it is what the rule styles, so the rule stays', () => {
+    const { css, dropped } = cssOf(':root.dark [data-a] [data-b]');
+    expect(dropped).toEqual([]);
+    expect(css).toBe(':root.dark :where(.pn-inbox) [data-a] [data-b] { color: red; }\n');
   });
 });

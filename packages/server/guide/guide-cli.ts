@@ -44,7 +44,8 @@ import {
 } from "@plannotator/shared/guide-store";
 import { getDisplayRepo, getMRLabel, getMRNumberLabel, getPRNumber, parsePRUrl, type PRRef } from "@plannotator/shared/pr-types";
 import { parseRemoteUrl } from "@plannotator/shared/repo";
-import { loadConfig, resolveGuideShareUrl, resolveSharingEnabled } from "@plannotator/shared/config";
+import { loadConfig, resolveGuideShareUrl, resolveGuideSharingEnabled } from "@plannotator/shared/config";
+import { reviewGuideCommand } from "@plannotator/shared/review-guide-open";
 import { validateGuideOutput } from "./guide-review";
 import { GuideShareError, shareGuide, unshareGuide } from "./guide-share";
 
@@ -81,7 +82,7 @@ export const GUIDE_CLI_USAGE = [
   "  --patch <file>     The unified diff the guide describes (`git diff <base>...HEAD > guide.patch`); `-` reads stdin",
   "  --snapshot <file>  A complete portable guide snapshot document (JSON)",
   "  --out <file>       Where to write the HTML (default: ./guided-review-<slug>.html); `-` writes to stdout",
-  "  --viewer-url <u>   Viewer base URL override (default https://guides.show/v1/; also PLANNOTATOR_GUIDE_VIEWER_URL)",
+  "  --viewer-url <u>   Viewer base URL override, default https://guides.show/v1/ (also PLANNOTATOR_GUIDE_VIEWER_URL)",
   "  --pr <url>         (import) The PR this guide reviews: it's saved with that PR's repository and labelled with it.",
   "                     Default: the guide's own PR, else the origin remote, else this directory.",
   "                     A --pr that names a different PR than the guide is refused.",
@@ -95,7 +96,8 @@ export const GUIDE_CLI_USAGE = [
   "  --json             Print { id, url, deleteToken, expiresAt? } instead of the bare URL",
   "  --token <t>        (unshare) The delete token printed when the guide was shared",
   "",
-  "Sharing is refused while PLANNOTATOR_SHARE=disabled (or `share: \"disabled\"` in config.json).",
+  "Sharing is refused while PLANNOTATOR_SHARE=disabled (or `share: \"disabled\"` in config.json),",
+  "or while an organization's managed settings disable it.",
   "",
   "Exit codes: 0 done · 1 not found / not exportable / invalid guide, snapshot or PR URL / share service error / could not save · 2 usage",
 ].join("\n");
@@ -161,7 +163,7 @@ export function runGuideList(): GuideCliResult {
 
 function git(args: string[], cwd: string): string | undefined {
   try {
-    return execFileSync("git", args, { cwd, env: childEnv(), encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).trim() || undefined;
+    return execFileSync("git", args, { cwd, env: childEnv(), encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true }).trim() || undefined;
   } catch {
     return undefined;
   }
@@ -187,6 +189,9 @@ interface AuthoredGuideOptions {
   /** Injected for deterministic tests. */
   readonly now?: string;
   readonly source?: GuideSnapshotSource;
+  /** Keep each section's Mermaid `diagram` (format version 5). The CLI's export does; the Inbox reads and checks
+   * chapter diagrams itself (only while Code review is on), so it leaves this off. */
+  readonly chapterDiagrams?: boolean;
 }
 
 /**
@@ -251,6 +256,21 @@ export function buildAuthoredGuideSnapshot(
       }
     }
   }
+  // A chapter's diagram (format version 5), Mermaid only here: nothing in an exported file sanitizes an HTML picture.
+  const diagrams: Array<{ kind: "mermaid"; source: string } | undefined> = [];
+  if (opts.chapterDiagrams && Array.isArray(g.sections)) {
+    g.sections.forEach((section, i) => {
+      const d = section && typeof section === "object" ? (section as Record<string, unknown>).diagram : undefined;
+      if (d === undefined) return void diagrams.push(undefined);
+      const r = (d && typeof d === "object" && !Array.isArray(d) ? d : {}) as Record<string, unknown>;
+      const extra = Object.keys(r).filter((k) => k !== "kind" && k !== "source");
+      if (r.kind !== "mermaid" || typeof r.source !== "string" || !r.source.trim() || extra.length > 0) {
+        problems.push(`sections[${i}].diagram must be { "kind": "mermaid", "source": "<Mermaid source>" }.`);
+        return void diagrams.push(undefined);
+      }
+      diagrams.push({ kind: "mermaid", source: r.source });
+    });
+  }
   if (problems.length > 0) return { ok: false, error: `Guide is not valid:\n- ${problems.join("\n- ")}` };
 
   const validated = validateGuideOutput(
@@ -268,8 +288,13 @@ export function buildAuthoredGuideSnapshot(
     ...((g.generator as GuideSnapshotGenerator | undefined) ?? {}),
   };
 
+  // validateGuideOutput keeps every section of a guide that passed the checks above, in order.
+  const guideOut =
+    diagrams.some(Boolean) && diagrams.length === validated.guide.sections.length
+      ? { ...validated.guide, sections: validated.guide.sections.map((section, i) => (diagrams[i] ? { ...section, diagram: diagrams[i] } : section)) }
+      : validated.guide;
   const snapshot = buildGuideSnapshot({
-    guide: validated.guide,
+    guide: guideOut,
     reviewed: [],
     review: { rawPatch, gitRef, ...(base && { base }), source },
     generator,
@@ -341,7 +366,7 @@ function loadSnapshotSource(args: SourceArgs, cwd: string, io: GuideCliIo, autho
       if (!existsSync(patchFile)) return { ok: false, result: { code: 1, stderr: `Patch file not found: ${patchFile}\n` } };
       rawPatch = readFileSync(patchFile, "utf-8");
     }
-    const built = buildAuthoredGuideSnapshot(readFileSync(guideFile, "utf-8"), rawPatch, { cwd, now: io.now, ...(authoredSource ? { source: authoredSource } : {}) });
+    const built = buildAuthoredGuideSnapshot(readFileSync(guideFile, "utf-8"), rawPatch, { cwd, now: io.now, chapterDiagrams: true, ...(authoredSource ? { source: authoredSource } : {}) });
     if (!built.ok) return { ok: false, result: { code: 1, stderr: `${built.error}\n` } };
     return { ok: true, snapshot: built.snapshot };
   }
@@ -400,8 +425,8 @@ export async function runGuideShare(argv: string[], env: NodeJS.ProcessEnv = pro
   if (!parsedSource.ok) return parsedSource.result;
   if (parsedSource.args.rest.length > 0) return { code: 2, stderr: `Unknown argument: ${parsedSource.args.rest[0]}\n\n${GUIDE_CLI_USAGE}\n` };
 
-  if (!resolveSharingEnabled(loadConfig(), env)) {
-    return { code: 1, stderr: "Sharing is disabled (PLANNOTATOR_SHARE=disabled or share: \"disabled\" in the data dir's config.json). Use `plannotator guide export` for a local file instead.\n" };
+  if (!resolveGuideSharingEnabled(loadConfig(), env)) {
+    return { code: 1, stderr: "Sharing is disabled (by an organization's managed settings, PLANNOTATOR_SHARE=disabled, or share: \"disabled\" in the data dir's config.json). Use `plannotator guide export` for a local file instead.\n" };
   }
   const source = loadSnapshotSource(parsedSource.args, cwd, io);
   if (!source.ok) return source.result;
@@ -510,7 +535,7 @@ export async function runGuideImport(argv: string[], cwd = process.cwd(), io: Gu
   if (ownUrl && !ownRef) return unrecognizedPr(ownUrl, "The guide's source.pr.url");
   const ownCanonical = ownRef ? canonicalPRUrl(ownRef) : undefined;
   if (argUrl && ownCanonical && argUrl.toLowerCase() !== ownCanonical.toLowerCase()) {
-    return { code: 1, stderr: `--pr ${prOpt.value} is not the PR the guide names (source.pr.url ${ownUrl}). Drop --pr, or fix source.pr in the guide.\n` };
+    return { code: 1, stderr: `--pr ${prOpt.value} is not the PR the guide names, source.pr.url ${ownUrl}\nDrop --pr, or fix source.pr in the guide.\n` };
   }
 
   const pr = argRef ?? ownRef;
@@ -538,7 +563,12 @@ export async function runGuideImport(argv: string[], cwd = process.cwd(), io: Gu
     omitHeadSha: argUrl !== undefined && !ownRef,
   });
   if (!saved.ok) return { code: 1, stderr: `Could not save the guide: ${saved.error}\n` };
-  return { code: 0, stdout: `${saved.id}\n`, stderr: `${caseWarning}Saved ${snapshot.guide.title} for ${label} (${repoKey}). The next \`plannotator review\` of that repository lists it under Guides.\n` };
+  return {
+    code: 0,
+    stdout: `${saved.id}\n`,
+    stderr: `${caseWarning}Saved ${snapshot.guide.title} for ${label} (${repoKey}). The next \`plannotator review\` of that repository lists it under Guides.\n`
+      + `Open the review on it: ${reviewGuideCommand(saved.id, prUrl)}\n`,
+  };
 }
 
 /**
@@ -552,6 +582,7 @@ function canonicalPRUrl(ref: PRRef): string {
   const host = lower === "www.github.com" || lower === "www.gitlab.com" ? lower.slice(4) : lower;
   if (ref.platform === "github") return `https://${host}/${ref.owner}/${ref.repo}/pull/${ref.number}`;
   if (ref.platform === "gitlab") return `https://${host}/${ref.projectPath}/-/merge_requests/${ref.iid}`;
+  if (ref.platform === "forgejo") return `${ref.scheme ?? "https"}://${host}/${ref.owner}/${ref.repo}/pulls/${ref.number}`;
   return `https://${host}/${ref.workspace}/${ref.repo}/pull-requests/${ref.number}`;
 }
 
@@ -560,7 +591,7 @@ function prSnapshotSource(ref: PRRef, url: string): GuideSnapshotSource {
   return {
     kind: "pr",
     repo: getDisplayRepo(ref),
-    pr: { url, number: getPRNumber(ref), ...(ref.platform === "bitbucket" ? {} : { platform: ref.platform }) },
+    pr: { url, number: getPRNumber(ref), ...(ref.platform === "bitbucket" || ref.platform === "forgejo" ? {} : { platform: ref.platform }) },
   };
 }
 

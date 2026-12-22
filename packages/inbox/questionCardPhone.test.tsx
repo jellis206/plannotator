@@ -7,8 +7,9 @@
  * matching and the owner's phone shows "Acce pt reco mme nded" and solid black
  * radios again, with nothing failing but a screenshot. This renders the card
  * as the Inbox does (a host status in the footer, a note picked, Accept
- * recommended offered) and checks every selector of those rules still finds
- * its element. The layout itself is proved in a real browser
+ * recommended offered), next to a fresh card with no status (Accept
+ * recommended alone at the row's end), and checks every selector of those
+ * rules still finds its element. The layout itself is proved in a real browser
  * (tests/e2e/inbox-mobile-fixes.spec.ts).
  *
  * DOM-gated (DOM_TESTS=1).
@@ -94,7 +95,6 @@ test.skipIf(!hasDom)('every selector of the card footer and control rules finds 
   const blocks = parseMarkdownToBlocks(DOC);
   const index = indexQuestionBlocks(blocks);
   const noteOnly: QuestionAnswer = { ...emptyQuestionAnswer(index[0]!), note: 'A note.' };
-  const tick: QuestionAnswer = { ...emptyQuestionAnswer(index[1]!), selected: ['Icebox'], note: 'Shipped too.' };
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
@@ -109,9 +109,9 @@ test.skipIf(!hasDom)('every selector of the card footer and control rules finds 
               block={block}
               question={question}
               questionTotal={index.length}
-              questionAnswer={question ? (question === index[0] ? noteOnly : tick) : undefined}
+              questionAnswer={question ? (question === index[0] ? noteOnly : emptyQuestionAnswer(question)) : undefined}
               onAnswerQuestion={() => {}}
-              renderQuestionFooter={() => <span className="ib-qfoot-st">Picked 8:48 AM · in your draft</span>}
+              renderQuestionFooter={(q) => (q.blockId === index[0]!.blockId ? <span className="ib-qfoot-st">Picked 8:48 AM · in your draft</span> : null)}
             />
           );
         })}
@@ -136,4 +136,49 @@ test('the drawn controls are the same for a touch screen and for iOS and iPadOS 
   expect(coarse).toBeTruthy();
   expect(coarse).toContain('appearance: none');
   expect(ios).toBe(coarse);
+});
+
+/**
+ * With the page pinned for a keyboard (phone.ts trackKeyboard), a focused field in the thread hides the reply foot.
+ * A radio or a checkbox opens no keyboard: picking a question's option must never hide Reply. The rule's field list
+ * is read from inbox.css and checked against the controls ui draws (happy-dom misreads a descendant combinator inside
+ * :has(), so the list is matched against the focused element itself).
+ */
+test.skipIf(!hasDom)("picking a question's option never hides the reply foot; a field that takes the keyboard does", async () => {
+  const css = readFileSync(resolve(import.meta.dir, 'inbox.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const rule = /:root\[data-ib-keyboard-pin\] \.ib-pane:has\(\.ib-pbody (:is\((?:[^()]|\([^()]*\))*\)):focus\) \.ib-pfoot\s*\{\s*display:\s*none;/.exec(css);
+  expect(rule).toBeTruthy();
+  const fields = rule![1]!;
+  const blocks = parseMarkdownToBlocks(DOC);
+  const index = indexQuestionBlocks(blocks);
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+  await act(async () =>
+    root!.render(
+      <div>
+        {blocks.map((block) => {
+          const question = index.find((q) => q.blockId === block.id);
+          return (
+            <BlockRenderer
+              key={block.id}
+              block={block}
+              question={question}
+              questionTotal={index.length}
+              questionAnswer={question ? emptyQuestionAnswer(question) : undefined}
+              onAnswerQuestion={() => {}}
+            />
+          );
+        })}
+        <input type="text" aria-label="Note" />
+        <textarea aria-label="Note" />
+      </div>,
+    ),
+  );
+  const radio = host.querySelector<HTMLInputElement>('input[type="radio"][data-question-control]')!;
+  const box = host.querySelector<HTMLInputElement>('input[type="checkbox"][data-question-control]')!;
+  expect(radio.matches(fields)).toBe(false);
+  expect(box.matches(fields)).toBe(false);
+  expect(host.querySelector('input[type="text"]')!.matches(fields)).toBe(true);
+  expect(host.querySelector('textarea')!.matches(fields)).toBe(true);
 });

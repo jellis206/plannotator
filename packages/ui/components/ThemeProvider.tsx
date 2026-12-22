@@ -2,10 +2,9 @@ import { createContext, useCallback, useContext, useEffect, useLayoutEffect, use
 import { configStore } from '../config/configStore';
 import { readThemePairCookies, writeThemePairCookies } from '../config/settings';
 import { useConfigValue } from '../config/useConfig';
-import { faviconDataUrl } from '@plannotator/core/favicon';
 import { storage } from '../utils/storage';
 import {
-  BUILT_IN_THEMES,
+  getAllThemes,
   getUnsupportedMode,
   resolvePairTheme,
   resolveThemeMode,
@@ -39,15 +38,12 @@ type ThemeProviderState = {
   darkTheme: string;
   setHalfTheme: (half: ThemeHalf, theme: string) => void;
   availableThemes: ThemeInfo[];
-  /**
-   * Whether this provider owns the document's favicon. Published so the Settings
-   * UI can hide the favicon control on hosts that did not opt in: a knob that
-   * changes nothing is worse than no knob.
-   */
+  /** Whether this provider owns the document's favicon (the `manageFavicon` prop). */
   manageFavicon: boolean;
 };
 
-const ThemeProviderContext = createContext<ThemeProviderState>({
+/** The context's value outside any ThemeProvider (see `useHasThemeProvider`). */
+const NO_PROVIDER_STATE: ThemeProviderState = {
   theme: 'dark',
   setTheme: () => null,
   mode: 'dark',
@@ -59,9 +55,11 @@ const ThemeProviderContext = createContext<ThemeProviderState>({
   lightTheme: 'plannotator',
   darkTheme: 'plannotator',
   setHalfTheme: () => null,
-  availableThemes: BUILT_IN_THEMES,
+  availableThemes: getAllThemes(),
   manageFavicon: false,
-});
+};
+
+const ThemeProviderContext = createContext<ThemeProviderState>(NO_PROVIDER_STATE);
 
 /**
  * Held on <html> while a theme change lands. theme.css sets every transition's
@@ -127,7 +125,7 @@ function applyThemeClasses(themeId: string, resolvedMode: 'dark' | 'light'): voi
   const schemeStale = !!el.style.colorScheme && el.style.colorScheme !== resolvedMode;
   if (unchanged && !schemeStale) return;
 
-  holdThemeSwitch();
+  if (el.classList.contains('transitions-ready')) holdThemeSwitch();
 
   if (schemeStale) el.style.colorScheme = resolvedMode;
 
@@ -172,10 +170,9 @@ interface ThemeProviderProps {
    * OFF by default, and deliberately so: `@plannotator/ui` is installed into
    * host applications with their own branding, and a mounted provider must not
    * silently replace a host page's favicon with Plannotator's. Plannotator's own
-   * apps pass `manageFavicon`; hosts opt in only if they want the same feature.
-   *
-   * The value also gates the Settings favicon control (see ThemeTab), so a host
-   * that leaves it off never renders a switch that would do nothing.
+   * apps pass `manageFavicon`; hosts opt in only if they want the same icon.
+   * There is one favicon (core/favicon.ts, Tater sitting), so there is nothing
+   * to choose.
    */
   manageFavicon?: boolean;
 }
@@ -209,26 +206,30 @@ export function ThemeProvider({
   const storePair = useConfigValue('themePair');
   const pair = pendingSeed.current ?? storePair;
   const mode = pair.mode;
-  const faviconStyle = useConfigValue('faviconStyle');
-
   useEffect(() => {
     if (!manageFavicon) return;
     if (typeof document === 'undefined') return;
-    let link = document.head.querySelector<HTMLLinkElement>('link[rel="icon"]');
-    if (!link) {
-      link = document.createElement('link');
-      link.rel = 'icon';
-      document.head.appendChild(link);
-    }
-    if (faviconStyle === 'classic') {
-      link.type = 'image/svg+xml';
-      link.removeAttribute('sizes');
-    } else {
-      link.type = 'image/png';
-      link.setAttribute('sizes', '64x64');
-    }
-    link.href = faviconDataUrl(faviconStyle);
-  }, [faviconStyle, manageFavicon]);
+    // Loaded only where the app owns the favicon: the icon's bytes stay out of a
+    // host's bundle (the guides.show viewer has a size budget). The page's first
+    // frame already shows it from the server's /favicon.ico. A data URL of the
+    // .ico with its sizes, so the tab keeps the 16 or 32 frame.
+    let cancelled = false;
+    void import('@plannotator/core/favicon').then(({ FAVICON_ICO_DATA_URL, FAVICON_ICO_SIZES }) => {
+      if (cancelled) return;
+      let link = document.head.querySelector<HTMLLinkElement>('link[rel="icon"]');
+      if (!link) {
+        link = document.createElement('link');
+        link.rel = 'icon';
+        document.head.appendChild(link);
+      }
+      link.type = 'image/x-icon';
+      link.setAttribute('sizes', FAVICON_ICO_SIZES);
+      link.href = FAVICON_ICO_DATA_URL;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [manageFavicon]);
 
   // Hand the resolved pair to the store as a SEED, not a user choice: seeding
   // writes memory + cookies only. Routing it through set() would queue a
@@ -384,7 +385,8 @@ export function ThemeProvider({
     lightTheme: pair.light,
     darkTheme: pair.dark,
     setHalfTheme,
-    availableThemes: BUILT_IN_THEMES,
+    // The person's own themes (themeRegistry's custom themes) first, then the built-ins.
+    availableThemes: getAllThemes(),
     manageFavicon,
   }), [mode, preferredMode, resolvedMode, colorTheme, pair.light, pair.dark, setMode, setColorTheme, setHalfTheme, manageFavicon]);
 
@@ -393,6 +395,16 @@ export function ThemeProvider({
       {children}
     </ThemeProviderContext.Provider>
   );
+}
+
+/**
+ * Whether a ThemeProvider is mounted above. Outside one, `useTheme()` answers
+ * the Plannotator palette in dark mode whatever the page shows, so a part
+ * that must match the page (the code fences' colours, `useFenceTheme`) reads
+ * the page itself instead.
+ */
+export function useHasThemeProvider(): boolean {
+  return useContext(ThemeProviderContext) !== NO_PROVIDER_STATE;
 }
 
 export const useTheme = () => {

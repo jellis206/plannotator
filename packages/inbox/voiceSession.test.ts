@@ -4,17 +4,18 @@
  *
  * What regresses: anything that sends by itself; a late answer writing into a box that was cancelled or closed; a hold
  * that turns into a tap (or the other way round); a clip dropped when the design keeps it for Retry; a silent clip
- * posted; a recording running past 2:00; two recordings at once.
+ * posted; a recording cut short; two recordings at once.
  */
 import { afterEach, describe, expect, test } from 'bun:test';
-import { createVoiceSession, VOICE_ASKING_GIVE_UP_MS, VOICE_CAP_MS, VOICE_OPENING_GIVE_UP_MS, VOICE_OPENING_SLOW_MS, VOICE_QUIET_STOP_MS, type VoiceAnswer, type VoiceDeps, type VoiceField, type VoiceSession } from './voiceSession';
+import { createVoiceSession, VOICE_ASKING_GIVE_UP_MS, VOICE_OPENING_GIVE_UP_MS, VOICE_OPENING_SLOW_MS, type VoiceAnswer, type VoiceLate, type VoiceDeps, type VoiceField, type VoiceSession } from './voiceSession';
 import { openVoiceRecorder, type VoiceRecorder } from './voiceRecorder';
+import { INBOX_VOICE_FAILURES, type InboxVoiceFailure } from '@plannotator/core/inbox-types';
 
 const LOUD = -20;
 const ROOM = -70;
 const TICK = 33;
 
-function script(options: { prompts?: boolean; refuseMic?: string; throwMic?: number; failStop?: boolean; open?: VoiceDeps['open'] } = {}) {
+function script(options: { prompts?: boolean; refuseMic?: string; throwMic?: number; failStop?: boolean; open?: VoiceDeps['open']; late?: (outcome: VoiceLate) => void } = {}) {
   let throwMic = options.throwMic ?? 0;
   const log: string[] = [];
   const posted: Blob[] = [];
@@ -108,7 +109,7 @@ function script(options: { prompts?: boolean; refuseMic?: string; throwMic?: num
       };
     },
   };
-  const session = createVoiceSession(deps);
+  const session = createVoiceSession(deps, options.late);
   return {
     log,
     posted,
@@ -116,6 +117,7 @@ function script(options: { prompts?: boolean; refuseMic?: string; throwMic?: num
     /** The signal each open was given. */
     opens,
     session,
+    field,
     detach: session.attach(field),
     value: () => value,
     type: (text: string) => {
@@ -303,33 +305,38 @@ describe('hold and tap', () => {
   });
 });
 
-describe('limits', () => {
-  test('stops itself at 2:00 and sends what it has, and a hold cannot run past it', async () => {
+describe('no time limit', () => {
+  test('a long hold stops only on release', async () => {
     const w = world();
     await held(w);
-    w.pass(VOICE_CAP_MS);
+    w.pass(45 * 60_000);
+    expect(w.session.view().phase).toBe('listening');
+    w.session.release();
     expect(w.session.view().phase).toBe('sending');
     expect(w.ticking()).toBe(false);
     await settle();
     expect(w.value()).toBe('Draft hello there');
   });
 
-  test('tap mode stops after quiet that follows speech', async () => {
+  test('tap mode stays on through a long pause', async () => {
     const w = world();
     await tapped(w);
     w.pass(500);
     w.level(ROOM);
-    w.pass(VOICE_QUIET_STOP_MS - 1000);
+    w.pass(15_000 - 1000);
     expect(w.session.view().phase).toBe('listening');
-    w.pass(1500);
-    expect(w.session.view().phase).toBe('sending');
+    w.pass(180_000);
+    expect(w.session.view().phase).toBe('listening');
+    w.session.stop();
+    await settle();
+    expect(w.value()).toBe('Draft hello there');
   });
 
   test('a hold never stops for quiet', async () => {
     const w = world();
     await held(w);
     w.level(ROOM);
-    w.pass(VOICE_QUIET_STOP_MS + 5000);
+    w.pass(15_000 + 5000);
     expect(w.session.view().phase).toBe('listening');
   });
 
@@ -401,7 +408,7 @@ describe('cancel', () => {
     const before = w.log.filter((line) => line === 'focus').length;
     w.session.covered();
     await settle();
-    w.pass(VOICE_CAP_MS);
+    w.pass(180_000);
     await settle();
     expect(w.session.view().phase).toBe('idle');
     expect(w.log).toContain('mic aborted');
@@ -665,6 +672,8 @@ describe('failures', () => {
     [{ code: 'voice_codex_failed' }, 'codexfailed'],
     [new Error('the Inbox went away'), 'inboxgone'],
     [{ code: null }, 'inboxgone'],
+    // A newer Inbox's code: never a crash, a plain failure that keeps the clip.
+    [{ code: 'voice_from_a_newer_inbox' as string as InboxVoiceFailure }, 'failed'],
   ] as const)('%p keeps the clip: only a press retries, and the same clip goes again', async (answer, trouble) => {
     const w = world();
     w.answer(answer as VoiceAnswer | Error, { text: 'second try' });
@@ -681,6 +690,20 @@ describe('failures', () => {
     expect(w.posted[1]).toBe(w.posted[0]!);
     expect(w.value()).toBe('Draft second try');
     expect(w.session.view()).toMatchObject({ trouble: null, kept: false });
+  });
+
+  test('every code the server can send has its own reason, not the unknown-code fallback', async () => {
+    for (const code of INBOX_VOICE_FAILURES) {
+      const w = world();
+      w.answer({ code });
+      await held(w);
+      w.session.release();
+      await settle();
+      expect(w.session.view().phase).toBe('idle');
+      expect(w.session.view().trouble, code).not.toBeNull();
+      expect(w.session.view().trouble, code).not.toBe('failed');
+      w.detach();
+    }
   });
 
   test('Discard drops the clip, and Retry then does nothing', async () => {
@@ -768,6 +791,100 @@ describe('failures', () => {
   });
 });
 
+describe('the field goes while the words are on their way', () => {
+  /** A take at its answer, held, with a host that takes the words once there is no field. */
+  const taken = async () => {
+    const late: VoiceLate[] = [];
+    const w = world({ late: (outcome) => late.push(outcome) });
+    let answer: (value: VoiceAnswer) => void = () => {};
+    w.answer(new Promise<VoiceAnswer>((resolve) => (answer = resolve)));
+    await held(w);
+    w.session.release();
+    await settle();
+    expect(w.session.view().phase).toBe('sending');
+    return { w, late, answer };
+  };
+
+  test('the host takes the words, and the field is left alone', async () => {
+    const { w, late, answer } = await taken();
+    w.detach();
+    expect(w.session.view().phase).toBe('sending');
+    expect(w.signals[0]!.aborted).toBe(false);
+    answer({ text: 'late words' });
+    await settle();
+    expect(late).toEqual([{ text: 'late words' }]);
+    expect(w.value()).toBe('Draft ');
+    expect(w.session.view().phase).toBe('idle');
+  });
+
+  test('a field back before the answer takes the words itself, and the host nothing', async () => {
+    const { w, late, answer } = await taken();
+    w.detach();
+    const again = w.session.attach(w.field);
+    // It reads this field as the first one was read: the wash and the caret follow what is typed here.
+    w.type('more ');
+    expect(w.session.view().caret).toBe(w.value().length);
+    answer({ text: 'words' });
+    await settle();
+    expect(late).toEqual([]);
+    expect(w.value()).toBe('Draft more words');
+    again();
+  });
+
+  test('a failed answer, the host gone: it says so. The host still drawn keeps the line and the clip for Retry', async () => {
+    const gone = await taken();
+    gone.w.detach();
+    gone.answer({ code: 'voice_refused' });
+    await settle();
+    expect(gone.late).toEqual([{ failed: true, retry: expect.any(Function), discard: expect.any(Function) }]);
+    expect(gone.w.session.view().trouble).toBeNull();
+    // Retry resends the clip it kept, and the words go the same way.
+    gone.w.answer({ text: 'second try' });
+    (gone.late[0] as { retry: () => void }).retry();
+    await settle();
+    expect(gone.w.posted).toHaveLength(2);
+    expect(gone.late[1]).toEqual({ text: 'second try' });
+
+    // A clip that cannot be sent again: nothing to retry.
+    const empty = await taken();
+    empty.w.detach();
+    empty.answer({ code: 'voice_empty' });
+    await settle();
+    expect(empty.late).toEqual([{ failed: true, retry: null }]);
+
+    const drawn = await taken();
+    const stopListening = drawn.w.session.subscribe(() => {});
+    drawn.w.detach();
+    drawn.answer({ code: 'voice_refused' });
+    await settle();
+    expect(drawn.late).toEqual([]);
+    expect(drawn.w.session.view()).toMatchObject({ trouble: 'refused', kept: true });
+    stopListening();
+  });
+
+  test('a mic still listening stops, and nothing is sent or handed over', async () => {
+    const late: VoiceLate[] = [];
+    const w = world({ late: (outcome) => late.push(outcome) });
+    await held(w);
+    w.detach();
+    expect(w.log).toContain('mic aborted');
+    expect(w.session.view().phase).toBe('idle');
+    await settle();
+    expect(w.posted).toHaveLength(0);
+    expect(late).toEqual([]);
+  });
+
+  test('Cancel in the meantime: the answer goes nowhere', async () => {
+    const { w, late, answer } = await taken();
+    w.detach();
+    w.session.cancel();
+    answer({ text: 'too late' });
+    await settle();
+    expect(late).toEqual([]);
+    expect(w.value()).toBe('Draft ');
+  });
+});
+
 describe('the words', () => {
   test('the wash fades, then goes; typing takes it away at once', async () => {
     const w = world();
@@ -796,4 +913,57 @@ test('starting in one composer cancels a recording in another', async () => {
   expect(one.session.view().phase).toBe('idle');
   expect(one.log).toContain('mic aborted');
   expect(two.session.view().phase).toBe('listening');
+});
+
+describe('continuous samples', () => {
+  function streaming() {
+    let push!: (samples: Float32Array) => void;
+    const w = world({
+      open: async () => ({
+        rate: 24_000, db: () => LOUD, stop: async () => [], abort: () => {}, onEnded: () => {},
+        onSamples: listener => { push = listener; },
+      }),
+    });
+    return { w, talk: (seconds: number, volume = 0.25) => push(new Float32Array(24_000 * seconds).fill(volume)) };
+  }
+
+  test('a refusal freezes uploads, keeps recording, then Retry continues from exactly the missing part', async () => {
+    const { w, talk } = streaming();
+    w.answer({ text: 'We crossed the river.' }, { code: 'voice_refused' }, { text: 'The river at dawn.' }, { text: 'At dawn we made camp.' });
+    await tapped(w);
+    // No timer ticks (a hidden page). Neither cuts nor voice detection depend on them.
+    talk(45);
+    await settle();
+    expect(w.posted).toHaveLength(1);
+    expect(w.session.meter().transcribedMs).toBe(44_000);
+    expect(w.value()).toBe('Draft ');
+    talk(45);
+    await settle();
+    expect(w.session.meter().stalled).toBe(true);
+    talk(30);
+    w.session.stop();
+    await settle();
+    expect(w.posted).toHaveLength(2);
+    expect(w.session.view()).toMatchObject({ trouble: 'refused', kept: true });
+    w.session.retry();
+    await settle();
+    expect(w.posted).toHaveLength(4);
+    expect(w.posted[2]).toBe(w.posted[1]);
+    expect(w.value()).toBe('Draft We crossed the river at dawn we made camp.');
+  });
+
+  test('Cancel during a live upload releases the request and ignores its answer', async () => {
+    const { w, talk } = streaming();
+    let answer!: (value: VoiceAnswer) => void;
+    w.answer(new Promise(resolve => { answer = resolve; }));
+    await tapped(w);
+    talk(31);
+    talk(1, 0);
+    expect(w.posted).toHaveLength(1);
+    w.session.cancel();
+    expect(w.signals[0].aborted).toBe(true);
+    answer({ text: 'cancelled' });
+    await settle();
+    expect(w.value()).toBe('Draft ');
+  });
 });

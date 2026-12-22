@@ -23,7 +23,7 @@
  * also turns the Inbox server off by config (`codexAskAiConfigArgs`, below).
  * Claude sessions disallow it by name (claude-agent-sdk.ts).
  *
- * The review server's agent jobs (code review, Code Tour, Guided Review,
+ * The review server's agent jobs (code review, Guided Review,
  * `agent-jobs.ts` in both runtimes) get the same env and, for `codex exec`,
  * the same `-c` override: none of them uses Plannotator's integration (each
  * returns its result on stdout or in its `-o` file).
@@ -50,6 +50,37 @@ export function askAiChildEnv(
 	env: Readonly<Record<string, string | undefined>> = process.env,
 ): Record<string, string | undefined> {
 	return { ...env, ...ASK_AI_CHILD_SWITCHES };
+}
+
+/**
+ * What Antigravity sets for the commands its agent runs: the enclosing
+ * session's language server, its token and its conversation. A review job's
+ * `agy` started from inside such a session must not inherit them, or it talks
+ * to the parent's language server. Only these names go; any other
+ * `ANTIGRAVITY_*` the person set stays.
+ */
+export const ANTIGRAVITY_CHILD_ENV_VARS: readonly string[] = [
+	"ANTIGRAVITY_AGENT",
+	"ANTIGRAVITY_AGENTAPI_EXE",
+	"ANTIGRAVITY_APP_DATA_DIR",
+	"ANTIGRAVITY_CONVERSATION_ID",
+	"ANTIGRAVITY_CSRF_TOKEN",
+	"ANTIGRAVITY_LS_ADDRESS",
+	"ANTIGRAVITY_LS_VERSION",
+	"ANTIGRAVITY_PROJECT_ID",
+	"ANTIGRAVITY_SOURCE_METADATA",
+	"ANTIGRAVITY_TRAJECTORY_ID",
+];
+
+/** A copy of `env` without `ANTIGRAVITY_CHILD_ENV_VARS`, for a child `agy`. */
+export function withoutAntigravityEnv(
+	env: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string | undefined> {
+	const out: Record<string, string | undefined> = {};
+	for (const [k, v] of Object.entries(env)) {
+		if (!ANTIGRAVITY_CHILD_ENV_VARS.includes(k)) out[k] = v;
+	}
+	return out;
 }
 
 /**
@@ -80,8 +111,8 @@ const CODEX_INBOX_SERVER = "plannotator-inbox";
 
 /**
  * The global `-c` override every `codex app-server` that Ask AI starts gets,
- * and every `codex exec` agent job of the review server (code review, Code
- * Tour, Guided Review). It turns off the Inbox MCP server. The marker in the
+ * and every `codex exec` agent job of the review server (code review,
+ * Guided Review). It turns off the Inbox MCP server. The marker in the
  * agent's env (`askAiChildEnv`) cannot do this, because Codex starts a stdio MCP server with
  * a cleared environment that holds only HOME, PATH and a few others
  * (codex-rs/rmcp-client `create_env_for_mcp_server`). Codex hooks get the
@@ -113,6 +144,23 @@ export function codexAskAiConfigArgs(configTexts: string | null | readonly strin
     "-c",
     `mcp_servers.${CODEX_INBOX_SERVER}={command='plannotator',args=['inbox','mcp'],env={PLANNOTATOR_ASK_AI_CHILD='1'},enabled=false}`,
   ];
+}
+
+/**
+ * What a single judgment (`CreateSessionOptions.oneShot`) adds to those: web search off, and each MCP server
+ * named in the config Codex reads off. The servers already have their transport, so `enabled=false` alone is valid.
+ * Names only as Codex allows them, and literal strings, for the same cmd.exe line. A name `-c` can't address (a
+ * quoted `"a.b"`) and a server this can't see (a plugin's, say) are left to the provider's own rule: any tool use ends the run.
+ */
+export function codexOneShotConfigArgs(configTexts: readonly string[]): string[] {
+  const names = new Set<string>();
+  for (const text of configTexts) {
+    for (const m of text.matchAll(/^\s*\[\s*mcp_servers\.(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_-]+))\s*[.\]]/gm)) {
+      const name = m[1] ?? m[2] ?? m[3]!;
+      if (/^[A-Za-z0-9_-]+$/.test(name)) names.add(name);
+    }
+  }
+  return ["-c", "web_search='disabled'", ...[...names].flatMap((name) => ["-c", `mcp_servers.${name}.enabled=false`])];
 }
 
 /**

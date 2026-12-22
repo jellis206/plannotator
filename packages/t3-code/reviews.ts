@@ -11,7 +11,7 @@ import {
   type PlannotatorToolInput, type PlannotatorSessionSummary, type PlannotatorCloseOutcome,
 } from "@plannotator/shared/plannotator-tool";
 import { privateWrite } from "./auth";
-import { hostResultSchema, t3Decision } from "./decision";
+import { hostResultSchema, t3Decision, type T3HostResult } from "./decision";
 import { T3Delivery, T3DeliveryRefused } from "./delivery";
 import { T3SessionBridge } from "./session-bridge";
 import { T3_TERMINAL, pause, type T3ThreadRead } from "./t3-client";
@@ -183,7 +183,10 @@ export class T3Reviews {
   }
 
   private async settle(review: Review, path: string): Promise<void> {
-    const result = hostResultSchema.parse(JSON.parse(readFileSync(path, "utf8")) as unknown);
+    const text = readFileSync(path, "utf8");
+    // The record is written whole (atomically), so one that does not parse never will.
+    let result: T3HostResult;
+    try { result = hostResultSchema.parse(JSON.parse(text) as unknown); } catch (error) { throw new T3DeliveryRefused(`The decision record cannot be read: ${String(error)}`); }
     const decision = t3Decision(result, { kind: review.kind, subject: review.subject, sessionId: review.id,
       target: review.target, gate: review.gate, directory: join(this.directory, review.id) });
     if (decision.action === "send") {
@@ -247,7 +250,7 @@ export class T3Reviews {
     this.openingIds.add(id);
     try {
       const [executable, ...prefix] = this.command;
-      const child = spawn(executable!, [...prefix, ...args], { cwd: this.cwd, detached: true, stdio: [stdin === undefined ? "ignore" : "pipe", log, log],
+      const child = spawn(executable!, [...prefix, ...args], { cwd: this.cwd, detached: true, windowsHide: true, stdio: [stdin === undefined ? "ignore" : "pipe", log, log],
         env: { ...process.env, PLANNOTATOR_DATA_DIR: this.dataDir, PLANNOTATOR_CWD: this.cwd,
           PLANNOTATOR_ORIGIN: "claude-code", PLANNOTATOR_REMOTE: "0", PLANNOTATOR_READY_FILE: this.path(review, "ready.jsonl"),
           PLANNOTATOR_HOST_RESULT_FILE: this.path(review, "result.json"), PLANNOTATOR_HOST_REVIEW_ID: id,

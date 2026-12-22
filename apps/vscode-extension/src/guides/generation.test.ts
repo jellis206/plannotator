@@ -105,7 +105,14 @@ function world(steps: unknown[], options: { pace?: number; resume?: GenerationIn
     resolveSymbol: async (name) => (name === "computeBackoff" ? { status: "found", path: "src/retryPolicy.ts", line: 1 } : { status: "missing" }),
     checkMermaid: async () => ({ ok: true, checked: true }),
   };
-  const log = () => (existsSync(logPath) ? readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
+  // The stub agent appends a line at a time while the test reads: a last line caught half written is left for the
+  // next read (a poll reading mid-write used to throw "Unexpected EOF").
+  const log = () => {
+    if (!existsSync(logPath)) return [];
+    const text = readFileSync(logPath, "utf8");
+    const whole = text.endsWith("\n") ? text : text.slice(0, text.lastIndexOf("\n") + 1);
+    return whole.split("\n").filter((l) => l.trim() !== "").map((l) => JSON.parse(l) as Record<string, any>);
+  };
   return { input, deps, log, permissions, offered };
 }
 
@@ -385,6 +392,28 @@ describe("guide generation over ACP", () => {
     await gen.run();
     expect(gen.state.diagramUnchecked).toBeUndefined();
     expect(loadSavedGuide(w.input.repoKey, gen.state.savedGuideId!)?.sidecar.diagramCheck).toBe("ok");
+  });
+
+  it("counts chapter diagrams: one unchecked chapter diagram marks the guide unchecked, and the diagram is saved", async () => {
+    const chapterSource = "flowchart LR\n c-->d";
+    const w = world([
+      header,
+      { mcp: { name: "guide_add_chapter", args: { title: "The retry budget", overview: "A policy decides how often to retry.", diagram: { kind: "mermaid", source: chapterSource } } } },
+      place("src/retryPolicy.ts", "c1"),
+      place("src/deliver.ts", "c1"),
+      place("src/deliver.test.ts", "c1"),
+      { mcp: { name: "guide_set_overview", args: { text: "Start here.", diagram: { kind: "mermaid", source: "flowchart LR\n a-->b" } } } },
+      { mcp: { name: "guide_finish" } },
+    ]);
+    // The overview's diagram is render-checked; the chapter's could not be.
+    w.deps.checkMermaid = async (source) => ({ ok: true, checked: source !== chapterSource });
+    const gen = new GuideGeneration(w.input, w.deps);
+    await gen.run();
+    expect(gen.state.status).toBe("finished");
+    expect(gen.state.diagramUnchecked).toBe(true);
+    const saved = loadSavedGuide(w.input.repoKey, gen.state.savedGuideId!);
+    expect(saved?.sidecar.diagramCheck).toBe("unchecked");
+    expect(saved?.envelope.guide.sections[0].diagram).toEqual({ kind: "mermaid", source: chapterSource });
   });
 });
 

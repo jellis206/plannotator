@@ -13,15 +13,20 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { stubbedAgentClis } from "../../../tests/helpers/agent-cli-guard";
 import { removeStubbedHtml, stubHookDistHtml } from "../../../tests/helpers/hook-dist-stub";
 import { NO_BROWSER } from "../../../tests/helpers/no-browser";
-import { type InboxEntry, inboxEntryOf, stopProvenInboxes } from "../../../tests/helpers/inbox-process";
+import { type InboxEntry, inboxEntryOf, stopInboxesUnder, stopInboxesUnderWhenGone, stopProvenInboxes } from "../../../tests/helpers/inbox-process";
+import { realProcessTimeout } from "../../../tests/helpers/real-process-timeout";
+realProcessTimeout();
 
 const entry = resolve(import.meta.dir, "index.ts");
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
+// After the cleanup hooks: a stub's failure stops the hooks registered behind it.
+const agents = stubbedAgentClis();
 
 function fakeGitHub(latest: string) {
   const requests: string[] = [];
@@ -50,6 +55,7 @@ test("a new release shows in the Inbox within seconds of a start, through a stal
   cleanups.push(() => removeStubbedHtml(stubs));
   const root = mkdtempSync(join(tmpdir(), "plannotator-update-notices-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  stopInboxesUnderWhenGone(root);
   const dataDir = join(root, "data");
   const home = join(root, "home");
   mkdirSync(dataDir, { recursive: true });
@@ -70,7 +76,7 @@ test("a new release shows in the Inbox within seconds of a start, through a stal
   const proc = Bun.spawn(["bun", "--define", '__CLI_VERSION__="0.28.10"', entry, "inbox", "--no-open"], {
     cwd: root,
     env: {
-      PATH: process.env.PATH ?? "",
+      ...agents.env,
       HOME: home,
       TMPDIR: tmpdir(),
       PLANNOTATOR_DATA_DIR: dataDir,
@@ -93,6 +99,8 @@ test("a new release shows in the Inbox within seconds of a start, through a stal
   let inbox: InboxEntry | null = null;
   cleanups.push(async () => {
     if (inbox) await stopProvenInboxes([{ entry: inbox, root }]);
+    // One that never wrote a registry (it runs in `root`), so this never waits on it.
+    await stopInboxesUnder(root);
     await proc.exited;
   });
 

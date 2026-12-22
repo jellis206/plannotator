@@ -25,7 +25,8 @@
  * PNG frames of two returns land in PLANNOTATOR_SCROLL_RETURN_SHOTS when set.
  */
 
-import { devices, expect, test, webkit, type Browser, type Page } from '@playwright/test';
+import { chooseSideBySide } from './file-toolbar';
+import { devices, expect, test, webkit, type Browser, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -116,6 +117,13 @@ const openerSelector = (opener: Opener, file: string) => {
   return `${scope} .ib-attachments:not(.ib-hatts-tiles) [data-attachment-id="${id}"]`;
 };
 
+/** A computer opens a picture in the lightbox first: its Open in viewer opens the file. A phone opens the file. */
+async function throughLightbox(p: Page) {
+  const box = p.locator('[data-image-lightbox]');
+  await expect(pane(p).or(box)).toBeVisible();
+  if (await box.count()) await p.locator('[data-lightbox-open-viewer]').click();
+}
+
 /** Where the opener sits in the thread's view, the view's scrollTop, and whether it has focus. */
 function where(p: Page, selector: string) {
   return p.evaluate(
@@ -180,7 +188,7 @@ async function leave(p: Page, how: Return, narrow: boolean): Promise<void> {
       return;
     }
     // ‹ Inbox leads only beside the thread: Side by side first (a pick, forgotten again).
-    await p.locator('[data-full-view-bar]').getByRole('button', { name: 'Side by side' }).click();
+    await chooseSideBySide(p);
     await expect(pane(p)).not.toHaveClass(/ib-full/);
     await forgetFileViewChoice(p);
   }
@@ -205,7 +213,12 @@ async function roundTrip(p: Page, { file, opener, how, narrow = false, shot }: {
   const before = await where(p, selector);
   expect(before.scrollTop, 'the thread is scrolled before the file opens').toBeGreaterThan(40);
   if (shot && shotsDir) await p.screenshot({ path: join(shotsDir, `${shot}-1-thread.png`) });
-  await p.locator(selector).click();
+  // Pressed where it is, as a person presses it: never scrolled first. A click that finds the opener still moving
+  // (the thread settles a pixel as its far messages' controls go plain) retries, and Playwright's retry scrolls the
+  // opener to the view's bottom edge (`scrollIntoView({ block: 'end' })`): the file then opens from a place
+  // 44 px from the one measured above, and comes back there, as it should.
+  await p.locator(selector).click({ scroll: 'none' });
+  if (opener === 'inline') await throughLightbox(p);
   await expect(pane(p)).toBeVisible();
   await p.waitForTimeout(300);
   if (shot && shotsDir) await p.screenshot({ path: join(shotsDir, `${shot}-2-file.png`) });
@@ -226,7 +239,7 @@ test('desktop 1440: side by side and full screen, every way back keeps the threa
   const p = await context.newPage();
   const errors: string[] = [];
   p.on('pageerror', (error) => errors.push(error.message));
-  // A markdown plan opens beside the thread; an HTML page and an image in the text open full screen.
+  // A markdown plan opens beside the thread; an HTML page, and an image in the text from its lightbox's Open in viewer, open full screen.
   for (const how of ['close', 'inbox', 'browser-back', 'step'] as const) await roundTrip(p, { file: 'rollout.md', opener: 'foot', how });
   for (const how of ['close', 'escape', 'inbox', 'browser-back', 'step'] as const) await roundTrip(p, { file: 'layout.html', opener: 'foot', how });
   for (const how of ['close', 'browser-back'] as const) await roundTrip(p, { file: 'rollout.md', opener: 'header', how });
@@ -251,6 +264,17 @@ test('desktop 1440: opened by keyboard, focus comes back to the tile or the imag
     await p.waitForTimeout(400);
     const before = await where(p, selector);
     await p.keyboard.press('Enter');
+    // A picture: the lightbox, and Escape gives focus back to it.
+    if (opener === 'inline') {
+      await expect(p.locator('[data-image-lightbox]')).toBeVisible();
+      await p.keyboard.press('Escape');
+      await expect(p.locator('[data-image-lightbox]')).toHaveCount(0);
+      await p.waitForTimeout(800);
+      const back = await where(p, selector);
+      expect(back.focused, `${opener} ${file}: focus back on the picture`).toBe(true);
+      expect(Math.abs(back.top - before.top)).toBeLessThanOrEqual(2);
+      continue;
+    }
     await expect(pane(p)).toBeVisible();
     await p.waitForTimeout(300);
     // Out by the keyboard: beside the thread, the file's × pressed with Enter; opened full screen from the
@@ -360,7 +384,7 @@ test("a comment opened from the reply box's list right after a file closes lands
   expect(saved).toBe(200);
   await loadThread(p);
   // The reply box open first, so nothing scrolls the thread between the close and the comment.
-  await p.locator('section.ib-pane .ib-pfoot').getByRole('button', { name: /^(Reply|Edit draft)$/ }).first().click();
+  await p.locator('section.ib-pane .ib-pfoot').getByRole('button', { name: /^Reply$|Edit draft$/ }).first().click();
   await expect(p.locator('[data-annotations-chip]')).toBeVisible();
   const tile = openerSelector('foot', 'rollout.md');
   await p.locator(tile).scrollIntoViewIfNeeded();

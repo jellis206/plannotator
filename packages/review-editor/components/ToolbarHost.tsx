@@ -1,4 +1,5 @@
-import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo } from 'react';
+import { LineFeedbackToolsContext } from './LineFeedbackTools';
+import React, { useContext, forwardRef, useCallback, useEffect, useImperativeHandle, useMemo } from 'react';
 import type {
   CodeAnnotation,
   CodeAnnotationType,
@@ -9,6 +10,7 @@ import type {
 } from '@plannotator/ui/types';
 import type { DiffTokenEventBaseProps } from '@pierre/diffs';
 import { useConfigValue } from '@plannotator/ui/config';
+import { useHighlightCopy } from '@plannotator/ui/utils/highlightCopy';
 import { useAnnotationToolbar } from '../hooks/useAnnotationToolbar';
 import { AnnotationToolbar } from './AnnotationToolbar';
 import { SuggestionModal } from './SuggestionModal';
@@ -16,6 +18,7 @@ import { ExpandedCommentDialog } from './ExpandedCommentDialog';
 import { getEnabledLabels } from './ConventionalLabelPicker';
 import type { AIChatEntry } from '../hooks/useAIChat';
 import { formatLineRange, formatTokenContext } from '../utils/formatLineRange';
+import { SelectionChooser, type DiffSelectionActions } from './SelectionChooser';
 
 export interface ToolbarHostHandle {
   handleLineSelectionEnd: (range: SelectedLineRange | null) => void;
@@ -54,6 +57,8 @@ interface ToolbarHostProps {
   aiHistoryMessages?: AIChatEntry[];
   /** Selected lines can only be asked about (no comments): the toolbar is the Ask box. */
   askOnly?: boolean;
+  /** A host's choices before the comment box (Comment · Ask). Absent: the comment box opens at once. */
+  selectionActions?: DiffSelectionActions;
 }
 
 /**
@@ -74,6 +79,7 @@ export const ToolbarHost = forwardRef<ToolbarHostHandle, ToolbarHostProps>(funct
     onViewAIResponse,
     aiHistoryMessages,
     askOnly = false,
+    selectionActions,
   },
   ref,
 ) {
@@ -85,7 +91,15 @@ export const ToolbarHost = forwardRef<ToolbarHostHandle, ToolbarHostProps>(funct
     onAddAnnotation,
     onEditAnnotation,
     askOnly,
+    chooser: !!selectionActions && !askOnly,
   });
+
+  // A drag over the diff becomes a line range (or a token) and the composer's
+  // textarea takes the focus, so the browser's copy has nothing: Ctrl+C copies
+  // the selected lines' code (the clicked token's text) as plain text. Text
+  // selected in the textarea, or anywhere in the page, still copies natively.
+  const selectedCode = toolbar.toolbarState?.tokenSelection?.fullText || toolbar.selectedOriginalCode;
+  useHighlightCopy(toolbar.toolbarState ? selectedCode : null);
 
   const conventionalCommentsEnabled = useConfigValue('conventionalComments');
   const conventionalLabelsJson = useConfigValue('conventionalLabels');
@@ -124,16 +138,22 @@ export const ToolbarHost = forwardRef<ToolbarHostHandle, ToolbarHostProps>(funct
     toolbar.handleCancel();
   }, [toolbar.handleCancel, toolbar.setShowCommentModal]);
   const handleEditSuggestion = useCallback(() => {
-    if (!toolbar.suggestedCode && toolbar.selectedOriginalCode) {
+    // Opening a suggestion here opens it as the inline box does, so emptying it
+    // means removing the lines (#4797). Prefilled only when first opened: a
+    // removal reopened stays empty.
+    if (!toolbar.showSuggestedCode && !toolbar.suggestedCode && toolbar.selectedOriginalCode) {
       toolbar.setSuggestedCode(toolbar.selectedOriginalCode);
     }
+    toolbar.setShowSuggestedCode(true);
     toolbar.setShowCommentModal(false);
     toolbar.setShowCodeModal(true);
   }, [
     toolbar.selectedOriginalCode,
     toolbar.setShowCodeModal,
     toolbar.setShowCommentModal,
+    toolbar.setShowSuggestedCode,
     toolbar.setSuggestedCode,
+    toolbar.showSuggestedCode,
     toolbar.suggestedCode,
   ]);
   const handleExpandedAskAI = useCallback((question: string) => {
@@ -152,12 +172,39 @@ export const ToolbarHost = forwardRef<ToolbarHostHandle, ToolbarHostProps>(funct
     return formatLineRange(toolbarState.range.start, toolbarState.range.end);
   }, [toolbar.editingAnnotationId, toolbar.toolbarState]);
 
-  const canSubmitAnnotation = toolbar.commentText.trim().length > 0 || toolbar.suggestedCode.trim().length > 0;
+  const feedbackTools = useContext(LineFeedbackToolsContext);
+  const target = toolbar.toolbarState?.range;
+  const fieldKey = feedbackTools && target ? JSON.stringify([filePath, target.side, target.start, target.end, toolbar.editingAnnotationId]) : undefined;
+  const canSubmitAnnotation = toolbar.canSubmit;
+
+  const takeSelection = useCallback(
+    (act: ((selection: { filePath: string; lineStart: number; lineEnd: number; side: 'old' | 'new' }) => void) | undefined) => {
+      const range = toolbar.toolbarState?.range;
+      if (!range || !act) return;
+      act({ filePath, lineStart: Math.min(range.start, range.end), lineEnd: Math.max(range.start, range.end), side: range.side === 'deletions' ? 'old' : 'new' });
+      toolbar.handleHide();
+    },
+    [filePath, toolbar.toolbarState, toolbar.handleHide],
+  );
+
+  if (toolbar.toolbarState && toolbar.choosing && selectionActions) {
+    return (
+      <SelectionChooser
+        toolbarRef={toolbar.toolbarRef}
+        position={toolbar.toolbarState.position}
+        range={toolbar.toolbarState.range}
+        actions={selectionActions}
+        onComment={toolbar.chooseComment}
+        onAsk={() => takeSelection(selectionActions.onAsk)}
+      />
+    );
+  }
 
   return (
     <>
       {toolbar.toolbarState && !toolbar.showCodeModal && (askOnly || !toolbar.showCommentModal) && (
         <AnnotationToolbar
+          voiceTarget={fieldKey ?? undefined}
           toolbarState={toolbar.toolbarState}
           toolbarRef={toolbar.toolbarRef}
           commentText={toolbar.commentText}
@@ -192,6 +239,7 @@ export const ToolbarHost = forwardRef<ToolbarHostHandle, ToolbarHostProps>(funct
 
       {toolbar.toolbarState && toolbar.showCommentModal && !askOnly && (
         <ExpandedCommentDialog
+          voiceTarget={fieldKey ?? undefined}
           title={expandedCommentTitle}
           commentText={toolbar.commentText}
           setCommentText={toolbar.setCommentText}
@@ -205,7 +253,7 @@ export const ToolbarHost = forwardRef<ToolbarHostHandle, ToolbarHostProps>(funct
           autoFocus={!toolbar.expandedComposerRequired}
           collapsible={!toolbar.expandedComposerRequired}
           onEditSuggestion={toolbar.expandedComposerRequired ? handleEditSuggestion : undefined}
-          hasSuggestedCode={toolbar.suggestedCode.trim().length > 0}
+          hasSuggestedCode={toolbar.suggestedCode.trim().length > 0 || toolbar.removingLines}
         />
       )}
 

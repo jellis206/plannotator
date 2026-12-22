@@ -1,7 +1,8 @@
 /**
  * The count on the Inbox's browser tab (approval "inbox-tab-count",
  * 2026-10-20): how many threads hold agent messages the person has not looked
- * at yet, as a badge on the favicon (white, near-black digits, a dark ring) and "(N) " before the title.
+ * at yet, as a badge on the favicon (white, near-black digits, a dark ring) and "(N) " before the title,
+ * and on the app's icon when the Inbox is installed as an app.
  *
  * What counts is the list rows' `unseen` (new since you looked), across every
  * project whatever the sidebar's filter, never the sidebar's waiting-on-you
@@ -11,8 +12,11 @@
  *
  * The title prefix is the accessible signal; nothing is said in a live region.
  */
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
+import { skipToken, useQuery } from '@tanstack/react-query';
 import type { InboxListRow, InboxListSection } from '@plannotator/core/inbox-types';
+import type { HeldThread } from './data/apply/record';
+import { inboxKeys } from './data/keys';
 
 /** Threads with agent messages the person has not looked at. */
 export function inboxTabCount(sections: readonly InboxListSection[]): number {
@@ -44,12 +48,48 @@ export function tabTitle(base: string, count: number): string {
   return count > 0 ? `(${count}) ${plain}` : plain;
 }
 
+/**
+ * The tab's title with a thread open (here or in its own tab, threadTab.ts): the thread's name, then the page's
+ * ("Retry jitter for fern-api · Plannotator Inbox"), so tabs on different threads tell apart in the tab strip.
+ * The count stays in front as on every tab: it counts the whole Inbox. No thread, or no name yet: the page's alone.
+ */
+export function threadTabTitle(name: string | null, base: string): string {
+  const shown = name?.replace(/\s+/g, ' ').trim();
+  return shown ? `${shown} · ${base}` : base;
+}
+
+/** The name of the open thread, as its row shows it, once the thread has been read; null with none open. */
+export function useOpenThreadName(threadId: string | null): string | null {
+  const { data } = useQuery<HeldThread>({ queryKey: inboxKeys.thread(threadId ?? ''), queryFn: skipToken, notifyOnChangeProps: ['data'] });
+  if (!threadId || !data) return null;
+  return data.row?.subject ?? data.thread.subject ?? null;
+}
+
+/**
+ * The same count on the installed app's icon (the Dock, the taskbar), through
+ * the Badging API: the number, and no badge at zero. A browser without the API
+ * does nothing, and a refusal is dropped: the tab still carries the count.
+ *
+ * The badge is one for all of the app's windows and the last write wins, so
+ * the window writes it only from a list it has read (App.tsx), never while it
+ * has none (zero then means "not known", not "nothing unread") and never when
+ * it goes away.
+ */
+export function setAppBadge(count: number, nav: Pick<Navigator, 'setAppBadge' | 'clearAppBadge'> = navigator): void {
+  try {
+    const done = count > 0 ? nav.setAppBadge?.(count) : nav.clearAppBadge?.();
+    void done?.catch(() => {});
+  } catch {
+    // Thrown, not rejected, by a browser whose API differs.
+  }
+}
+
 /** The icon is drawn at 64 px; the browser scales it to the tab (16 or 32). */
 export const TAB_ICON_SIZE = 64;
 const BADGE_HEIGHT = 40;
 // White with near-black digits and a dark ring (the owner's pick of four, 2026-10-20): Tater
-// is orange, and a red or blue badge sat close to it, or to the goggles, at tab size. The ring
-// is 4 px at 64, one full pixel at 16, so the badge stays apart from the light goggles.
+// is orange, and a red or blue badge sat close to it at tab size. The ring is 4 px at 64, one
+// full pixel at 16, so the badge stays apart from Tater's light goggles and laptop.
 const BADGE_RING = 4;
 const BADGE_FILL = '#ffffff';
 const BADGE_RING_COLOR = '#18181b';
@@ -84,6 +124,7 @@ function drawOnCanvas(base: CanvasImageSource, count: number, doc: Document): st
   canvas.height = TAB_ICON_SIZE;
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
+  // The plain icon is already 64 (core/favicon.ts): drawn 1:1 under the badge.
   ctx.drawImage(base, 0, 0, TAB_ICON_SIZE, TAB_ICON_SIZE);
   if (label) {
     const { x, y, w, h } = badgeBox(label);
@@ -148,10 +189,12 @@ type BaseIcon = { dataUrl: string; image: HTMLImageElement | null };
 
 /**
  * Keeps the tab's title and favicon in step with `count`. The plain icon is
- * the one the page loaded with (`/favicon.png`, which the server picks from
- * the person's favicon style); it is read once, and each count is drawn once.
+ * the one the page loaded with (`/favicon.ico`, Tater sitting). The badge is
+ * drawn over the same icon as one PNG, `/favicon.png` (64 px), read once; each
+ * count is drawn once. `threadName`: the open thread's name, which leads the
+ * title (`threadTabTitle`).
  */
-export function useTabCount(count: number): void {
+export function useTabCount(count: number, threadName: string | null = null): void {
   const original = useRef<{ title: string; href: string; type: string | null } | null>(null);
   const base = useRef<Promise<BaseIcon | null> | null>(null);
   const drawn = useRef(new Map<number, string>());
@@ -166,7 +209,6 @@ export function useTabCount(count: number): void {
       };
     }
     const start = original.current;
-    document.title = tabTitle(start.title, count);
     if (!link) return;
     if (count <= 0) {
       setIcon(link, start.href, start.type);
@@ -179,7 +221,7 @@ export function useTabCount(count: number): void {
       setIcon(link, ready, null);
       return;
     }
-    base.current ??= loadBase(start.href);
+    base.current ??= loadBase('/favicon.png');
     void base.current.then((icon) => {
       // A failed read is tried again at the next count.
       if (!icon) base.current = null;
@@ -197,6 +239,13 @@ export function useTabCount(count: number): void {
       cancelled = true;
     };
   }, [count]);
+
+  // The title, after the effect above read the page's own (`original`).
+  useEffect(() => {
+    const base = original.current?.title;
+    // The page's title has no count (`original`); a thread named "(2) …" keeps its name.
+    if (base !== undefined) document.title = `${count > 0 ? `(${count}) ` : ''}${threadTabTitle(threadName, base)}`;
+  }, [count, threadName]);
 
   // Leave the tab as it was found when the window goes away (a test's unmount).
   useEffect(
@@ -234,4 +283,15 @@ async function loadBase(href: string): Promise<BaseIcon | null> {
   } catch {
     return null;
   }
+}
+
+export function useInboxBadges(sections: readonly InboxListSection[], thread: string | null, latest: import("./api").ListModel | null) {
+  // The tab's count (tabCount.ts): every thread with news the person has not looked at, from the
+  // latest main list across projects. A coordinator’s workers live in its Threads panel.
+  const tabCount = useMemo(() => inboxTabCount(sections), [sections]);
+  useTabCount(tabCount, useOpenThreadName(thread));
+  // The installed app's badge is shared by every window: only a window that has read a list writes it.
+  useEffect(() => {
+    if (latest) setAppBadge(tabCount);
+  }, [latest, tabCount]);
 }

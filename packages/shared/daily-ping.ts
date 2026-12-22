@@ -18,6 +18,9 @@
  *    so the server counts daily users without an ID.
  * At most five pings a computer a day. No ID, no OS, nothing else. The server
  * adds 1 to that day's totals and keeps nothing else (apps/telemetry).
+ * Earlier releases also sent `favicon` (the favicon picked in
+ * Settings); there is one favicon now, so it is no longer sent. The server
+ * still accepts a body with it.
  *
  * When a check sends (every gate, in order):
  *  - a release build: `version` is X.Y.Z, and the build says it is a release.
@@ -29,8 +32,9 @@
  *    dev build and never reaches the real host. Under the test sandbox
  *    (PLANNOTATOR_TEST_SANDBOX, or NODE_ENV=test) it only ever sends to a
  *    loopback PLANNOTATOR_TELEMETRY_URL;
- *  - not turned off by the environment: NO_ANON_PING, the do-not-track
- *    convention, CI (config.ts parseTelemetryEnvOff). There is no config key
+ *  - not turned off by managed `telemetry: false` or the environment: NO_ANON_PING
+ *    or a CI variable (config.ts parseTelemetryEnvOff). DO_NOT_TRACK does not affect it (owner
+ *    decision, 2026-12-01: it is for usage metrics). There is no config key
  *    and no Settings switch;
  *  - this tool has not sent yet today (`sent` for today's `day`);
  *  - this process holds `ping.lock` (O_EXCL, waited for up to a few seconds,
@@ -39,7 +43,7 @@
  *    `first: 1`. A process whose lock was taken over (it slept past a minute)
  *    sends nothing more, writes nothing and leaves the other's lock alone.
  * On by default with no in-app notice (owner decision): people are told by the
- * release notes, the privacy page and the Inbox's Settings > About.
+ * release notes and the privacy page.
  * The POST runs in the background with a 3 s timeout. Only a 2xx records the
  * day: offline or a failure tries again at the tool's next check.
  *
@@ -69,6 +73,7 @@ export const DAILY_PING_LOCK_WAIT_MS = 5_000;
 
 export const DAILY_PING_TOOLS = ["inbox", "plan", "review", "annotate", "last"] as const;
 export type DailyPingTool = (typeof DAILY_PING_TOOLS)[number];
+
 
 const DAY_MS = 86_400_000;
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -138,6 +143,7 @@ export function isReleaseVersion(version: string | undefined): version is string
 export function dailyPingBody(version: string, ageWeek: 1 | 2 | 3 | 4, tool: DailyPingTool, first: boolean): string {
   return JSON.stringify({ version, age_week: ageWeek, tool, first: first ? 1 : 0 });
 }
+
 
 /** The CLI commands that annotate the last message (apps/hook/server/index.ts). */
 const LAST_COMMANDS = ["annotate-last", "last", "opencode-annotate-last", "copilot-last"];

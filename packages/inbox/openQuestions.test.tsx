@@ -22,14 +22,15 @@ import { createRoot, type Root } from 'react-dom/client';
 import { parseInboxQuestionBlocks } from '@plannotator/core/inbox-questions';
 import type { InboxAuthor, InboxMessageWire, InboxProject, InboxQuestion, InboxThread } from '@plannotator/core/inbox-types';
 import type { QuestionAnswer } from '@plannotator/core/question-block';
+import { expectFocusOn } from '../../tests/helpers/focus';
 import { parseInboxActionBlocks } from '@plannotator/core/inbox-actions';
-import { openActionState, openItemsHeading, openItemsLabel, openQuestionsShown, openQuestionState, placeOf, reaskItemLabel, skipAllCandidates, skipSelection, skipToggledAnswer, threadOpenActions, threadOpenQuestions } from './openQuestions';
+import { openActionState, openItemsHeading, openItemsLabel, openItemsUrgency, openQuestionsShown, openQuestionState, placeOf, reaskItemLabel, skipAllCandidates, skipSelection, skipToggledAnswer, threadOpenActions, threadOpenQuestions } from './openQuestions';
+import { adoptThreadPaneOn } from './threadPane/threadPaneOn';
 import { footFitCandidates, footFitCandidatesWithSteps, footRowOpenQuestionsForm, footRowTokens, onOneLine, onOneRow, openQuestionsFormText, pillHitsButtons } from './footFit';
 
 const hasDom = typeof document !== 'undefined';
 const { ThreadPane } = (hasDom ? await import('./components/Thread') : {}) as typeof import('./components/Thread');
 const { FullScreenComposer } = (hasDom ? await import('./components/FullScreenComposer') : {}) as typeof import('./components/FullScreenComposer');
-
 const PROJECT: InboxProject = { id: 'prj_1', key: 'billing-abcdef', name: 'billing-svc', root: '/work/billing', created_at: '2026-10-22T09:00:00.000Z' };
 const A: Extract<InboxAuthor, { kind: 'agent' }> = { kind: 'agent', host: 'claude-code', session: 'ses_a', name: null };
 const id = (n: number) => `msg_01M5OQ0000000000000000000${n}`;
@@ -122,6 +123,21 @@ describe('the rules (openQuestions.ts)', () => {
     expect(questions.map((q) => q.messageId)).toEqual([M2, M3, M5, M6]);
     expect(questions.map((q) => q.prompt)).not.toContain('Approve the 2FA prompt');
     expect(replaced).toBe(1);
+  });
+
+  test("the foot's button says what still waits as the list does: Stopped wins, else the work held up, each piece once", () => {
+    const { questions } = threadOpenQuestions(sample());
+    // M3 stopped the agent; M5's Holds up is in the draft (picked), so it no longer waits.
+    expect(openItemsUrgency(questions, [])).toEqual({ kind: 'stopped' });
+    const rest = questions.filter((q) => !q.question.stopped);
+    expect(openItemsUrgency(rest, [])).toBeNull();
+    const held = rest.map((q) => ({ ...q, picked: false }));
+    expect(openItemsUrgency(held, [])).toEqual({ kind: 'holds', count: 2 });
+    // An action item holding up the same work counts it once; one that stopped the agent wins.
+    const m5 = actionMessage(5, actionBlock('Click Approve in Okta', ['Holds up: the retry worker; the release']), 5);
+    expect(openItemsUrgency(held, threadOpenActions([m5]))).toEqual({ kind: 'holds', count: 3 });
+    const m3 = actionMessage(3, actionBlock('Touch the security key', ['Stopped: the publish']), 3);
+    expect(openItemsUrgency([], threadOpenActions([m3]))).toEqual({ kind: 'stopped' });
   });
 
   test('a row shows the draft pick first, else Stopped, else Holds up', () => {
@@ -245,6 +261,20 @@ describe('fitting the foot on one line (footFit.ts)', () => {
     expect(openQuestionsFormText(12, 'count')).toBe('12');
   });
 
+  test('after Skip them every form with words reads "N to skip", N being what Skip them counted (a question that came after stays open; action items are never skipped); nothing to count reads "Questions", or nothing at all when every question is answered in the draft, never "0"', () => {
+    expect(openQuestionsFormText(6, 'full', 0, false, 6)).toBe('6 to skip');
+    expect(openQuestionsFormText(6, 'short', 0, false, 6)).toBe('6 to skip');
+    expect(openQuestionsFormText(6, 'count', 0, false, 6)).toBe('6');
+    expect(openQuestionsFormText(6, 'short', 2, false, 6)).toBe('6 to skip');
+    // A seventh question landed after Skip them: this Send still skips the six.
+    expect(openQuestionsFormText(7, 'full', 0, false, 6)).toBe('6 to skip');
+    expect(openQuestionsFormText(7, 'count', 0, false, 6)).toBe('6');
+    expect(openQuestionsFormText(0, 'full')).toBe('Questions');
+    expect(openQuestionsFormText(0, 'count')).toBe('Questions');
+    expect(openQuestionsFormText(0, 'full', 0, false, null, true)).toBe('');
+    expect(openQuestionsFormText(0, 'count', 0, false, null, true)).toBe('');
+  });
+
   test('with action items: the long form names each kind; the short forms count both (the fallback the row already had)', () => {
     expect(openQuestionsFormText(0, 'full', 1)).toBe('1 open action item');
     expect(openQuestionsFormText(0, 'full', 3)).toBe('3 open action items');
@@ -265,13 +295,12 @@ describe('fitting the foot on one line (footFit.ts)', () => {
     expect(onOneLine([553, 553, 605])).toBe(false);
   });
 
-  test('the whole row shortens in the owner\'s order before the status wraps: the keycaps, skip, Edit, the checklist, the count, the draft words, tight', () => {
-    expect([0, 1, 2, 3, 4, 5, 6, 7].map((level) => footRowTokens(level))).toEqual(['', 'keys', 'keys skip', 'keys skip edit', 'keys skip edit steps', 'keys skip edit steps oq', 'keys skip edit steps oq draft', 'keys skip edit steps oq draft tight']);
-    // A phone has one more step: Edit draft as its pencil. Other windows stop at tight.
-    expect(footRowTokens(8, true)).toBe('keys skip edit steps oq draft tight icon');
-    expect(footRowTokens(8)).toBe('keys skip edit steps oq draft tight');
+  test('the whole row shortens in the owner\'s order before the status wraps: the keycaps, Edit, the checklist, the count, the draft words, tight', () => {
+    expect([0, 1, 2, 3, 4, 5, 6].map((level) => footRowTokens(level))).toEqual(['', 'keys', 'keys edit', 'keys edit steps', 'keys edit steps oq', 'keys edit steps oq draft', 'keys edit steps oq draft tight']);
+    // No step for a skip chip (it lives in the open questions list) and none past tight.
+    expect(footRowTokens(9)).toBe('keys edit steps oq draft tight');
     // The open questions button keeps its longest form until the oq step (after the checklist gave way), then shows its count.
-    expect([0, 1, 2, 3, 4, 5, 7].map((level) => footRowOpenQuestionsForm(level, 'full'))).toEqual(['full', 'full', 'full', 'full', 'full', 'count', 'count']);
+    expect([0, 1, 2, 3, 4, 5, 6].map((level) => footRowOpenQuestionsForm(level, 'full'))).toEqual(['full', 'full', 'full', 'full', 'count', 'count', 'count']);
     expect(footRowOpenQuestionsForm(0, 'short')).toBe('short');
   });
 
@@ -308,6 +337,8 @@ let savedFetch: typeof fetch;
 
 beforeEach(() => {
   if (!hasDom) return;
+  // Work and decisions (experimental, off by default) on: its way in is the list's last item (switched off: threadPane/threadPane.test.tsx).
+  adoptThreadPaneOn(true);
   savedFetch = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const path = String(input);
@@ -325,6 +356,7 @@ afterEach(() => {
   root = null;
   host = null;
   globalThis.fetch = savedFetch;
+  adoptThreadPaneOn(false);
 });
 
 async function settle() {
@@ -394,15 +426,19 @@ async function openList() {
   await until(() => !!list(), 'the list');
 }
 
-test.skipIf(!hasDom)('the button sits after Reply (no Re-ask in the foot), counts 4 questions (no replaced one) and the action item, and opens a menu', async () => {
+test.skipIf(!hasDom)('the button sits after Reply (no Re-ask in the foot), counts the 3 unanswered questions (no replaced one, not the one in the draft) and the action item, and opens a menu', async () => {
   const el = await render(thread(sample()));
   const b = button()!;
-  // Both kinds wait: "open" goes and each is named (owner, 2026-10-30).
-  expect(b.textContent?.trim()).toBe('4 questions, 1 action item');
+  // Both kinds wait: "open" goes and each is named (owner, 2026-10-30). The picked question is the draft's to count
+  // (approval "reply-bar-pairs"): its row stays in the list. A question that stopped the agent says so beside the
+  // count, as the list's badge does, and turns the button amber ("Uniform A").
+  expect(b.textContent?.trim()).toBe('3 questions, 1 action item· Stopped');
+  expect(b.hasAttribute('data-oq-urgent')).toBe(true);
+  expect(b.getAttribute('aria-label')).toBe('3 questions, 1 action item, Stopped');
   const foot = [...el.querySelectorAll('[data-foot-buttons] button')].map((n) => n.textContent?.trim());
   expect(foot).not.toContain('Re-ask');
   expect(el.querySelector('[data-foot-buttons] [data-reask]')).toBeNull();
-  expect(foot.indexOf('4 questions, 1 action item')).toBe(foot.indexOf('Edit draft') + 1);
+  expect(foot.indexOf('3 questions, 1 action item· Stopped')).toBe(foot.indexOf('Edit draft') + 1);
   expect(b.getAttribute('aria-haspopup')).toBe('menu');
   expect(b.getAttribute('aria-expanded')).toBe('false');
   expect(b.hasAttribute('title')).toBe(false);
@@ -432,13 +468,14 @@ test.skipIf(!hasDom)('the button sits after Reply (no Re-ask in the foot), count
   expect(all.indexOf(actionRows()[0]!)).toBe(4);
   expect(actionRows()[0]!.querySelector('.ib-oq-n.ib-oq-act svg')).not.toBeNull();
   expect(actionRows()[0]!.getAttribute('aria-label')).toMatch(/^Approve the 2FA prompt\. Action item\. /);
-  // Re-ask on the list's last row, a menu item after the rows, then "Skip…" (approval "oq-skip-select").
+  // Re-ask on the list's last row, a menu item after the rows, then "Skip…" (approval "oq-skip-select"), then the quiet
+  // way into Work and decisions.
   const item = reaskItem()!;
   expect(item.getAttribute('role')).toBe('menuitem');
   expect(item.textContent?.trim()).toBe('Re-ask in one new message');
-  const lastTwo = [...list()!.querySelectorAll('[role="menuitem"]')].slice(-2);
+  const lastThree = [...list()!.querySelectorAll('[role="menuitem"]')].slice(-3);
   // Identity as booleans: a failing DOM-node diff is slow to print.
-  expect(lastTwo[0] === item && lastTwo[1]!.hasAttribute('data-open-questions-skip-mode')).toBe(true);
+  expect(lastThree[0] === item && lastThree[1]!.hasAttribute('data-open-questions-skip-mode') && lastThree[2]!.hasAttribute('data-open-questions-pane')).toBe(true);
   expect(document.getElementById(item.getAttribute('aria-describedby')!)?.textContent).toMatch(/^Ask Claude Code to ask the 3 open questions and 1 action item again, together in one message.* Your 1 pick is sent too\.$/);
   // No native tooltips anywhere in the list.
   expect(list()!.querySelector('[title]')).toBeNull();
@@ -455,7 +492,7 @@ test.skipIf(!hasDom)('choosing a row in the middle fold opens that message, scro
   const card = el.querySelector<HTMLElement>(`[data-message-id="${M2}"] [data-question-key]`)!;
   await until(() => card.classList.contains('ib-q-target'), 'the ring on the card');
   // Focus went to the card, not back to the button.
-  expect(document.activeElement).toBe(card);
+  expectFocusOn(card, 'the question card');
 });
 
 test.skipIf(!hasDom)('a folded message (one line) opens too', async () => {
@@ -474,9 +511,15 @@ test.skipIf(!hasDom)('arrow keys move through the rows; Escape closes the list a
     b.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
   });
   await until(() => !!list(), 'the list from the keyboard');
+  // The list's first item is the skip row's toggle (approval "reply-bar-pairs"), then the rows.
+  await until(() => !!list()?.querySelector('[data-skip-toggle][data-highlighted]'), 'the skip toggle highlighted');
+  await act(async () => {
+    (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+  });
   await until(() => rows().some((r) => r.hasAttribute('data-highlighted')), 'a highlighted row');
   const highlighted = () => rows().findIndex((r) => r.hasAttribute('data-highlighted'));
   const start = highlighted();
+  expect(start).toBe(0);
   // No per-row Skip (approval "oq-skip-select"): one step to the next row.
   await act(async () => {
     (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
@@ -627,17 +670,26 @@ describe('Q opens the list (shortcuts/thread.shortcuts.ts openItems)', () => {
   test.skipIf(!hasDom)('Q does nothing with single-key shortcuts off, and works again when they come back', async () => {
     const prefs = await import('./shortcuts/prefs');
     await render(thread(sample()));
-    act(() => prefs.setSingleKeys(false));
+    act(() => {
+      prefs.setKeyHints(true);
+      prefs.setSingleKeys(false);
+    });
     try {
       await pressKey('q');
       expect(list()).toBeNull();
       expect(button()!.hasAttribute('aria-keyshortcuts')).toBe(false);
       expect(button()!.querySelector('[data-shortcut-hint]')).toBeNull();
-    } finally {
       act(() => prefs.setSingleKeys(true));
+      expect(button()!.getAttribute('aria-keyshortcuts')).toBe('Q');
+      expect(button()!.querySelector('[data-shortcut-hint="inbox-thread.openItems"]')).not.toBeNull();
+    } finally {
+      act(() => {
+        prefs.setSingleKeys(true);
+        prefs.setKeyHints(false);
+      });
     }
-    expect(button()!.getAttribute('aria-keyshortcuts')).toBe('Q');
-    expect(button()!.querySelector('[data-shortcut-hint="inbox-thread.openItems"]')).not.toBeNull();
+    // Keycaps on buttons are off by default: Q still opens the list.
+    expect(button()!.querySelector('[data-shortcut-hint]')).toBeNull();
     await pressKey('q');
     await until(() => !!list(), 'the list once keys are back');
   });
@@ -647,7 +699,7 @@ test.skipIf(!hasDom)('on a phone: the long form first, and the list is a bottom 
   await render(thread(sample()), { phone: true });
   const b = button()!;
   // The owner's words on a phone too (no layout here, so nothing is shortened): "it should say both".
-  expect(b.textContent?.trim()).toBe('4 questions, 1 action item');
+  expect(b.textContent?.trim()).toBe('3 questions, 1 action item· Stopped');
   expect(b.getAttribute('data-label-form')).toBe('full');
   await openList();
   const positioner = list()!.closest('.ib-oq-pos')!;
@@ -669,7 +721,93 @@ const allSent = (keepAction: boolean) =>
 
 test.skipIf(!hasDom)('no button when nothing is open', async () => {
   await render(thread(allSent(false)));
-  expect(button()).toBeNull();
+  expect(button() === null).toBe(true);
+});
+
+/** Every question answered in the draft (picked, not sent), the action item done: nothing is left unanswered. */
+const allPicked = () =>
+  sample().map((m) => ({
+    ...m,
+    ...(m.questions ? { questions: m.questions.map((q) => (q.state === 'open' ? { ...q, state: 'picked' as const, revision: 1, answer: answerFor(q, ['Yes']) } : q)) } : {}),
+    ...(m.actions ? { actions: m.actions.map((a) => ({ ...a, state: 'sent' as const })) } : {}),
+  }));
+
+test.skipIf(!hasDom)('every question answered in the draft: the button is its icon alone ("? ⌄", no count, never "0"), named "Questions, all answered in your draft"; its list stays; the draft counts them', async () => {
+  const el = await render(thread(allPicked()));
+  const b = button();
+  expect(b === null).toBe(false);
+  expect(b!.querySelector('[data-oq-words]')!.textContent).toBe('');
+  expect(/\d/.test(b!.textContent ?? '')).toBe(false);
+  expect(b!.getAttribute('aria-label')).toBe('Questions, all answered in your draft');
+  expect(b!.getAttribute('aria-keyshortcuts')).toBe('Q');
+  // The draft holds them: Send and Edit draft, and on a computer the status says how many.
+  const foot = [...el.querySelectorAll('[data-foot-buttons] button')].map((n) => n.textContent?.replace(/\s+/g, ' ').trim());
+  expect(foot[0]).toBe('Send');
+  expect(el.querySelector('[data-foot-status] [data-draft-foot]')!.textContent).toContain('4 picks');
+  // The list still opens on its rows, each a draft answer (so Unskip stays in reach).
+  await openList();
+  expect(rows().length).toBe(4);
+  expect(rows().every((r) => (r.textContent ?? '').includes('Draft'))).toBe(true);
+});
+
+test.skipIf(!hasDom)('on a phone: Send first, then one Draft button carrying the count (picks and comments), then the unanswered questions; no status; the keys stay', async () => {
+  const el = await render(thread(sample()), { phone: true });
+  const buttons = [...el.querySelectorAll<HTMLButtonElement>('[data-foot-buttons] > button')];
+  expect(buttons[0]!.textContent?.trim()).toBe('Send');
+  const draft = buttons[1]!;
+  expect(draft.hasAttribute('data-edit-draft')).toBe(true);
+  // "✎ Draft 1": the one pick, once. Its name says what the count holds.
+  expect(draft.querySelector('[data-draft-count]')!.textContent).toBe('1');
+  // Its name starts with what it shows ("Draft 1"), then what the count holds, then what it does.
+  expect(draft.getAttribute('aria-label')).toBe('Draft 1: 1 pick. Edit draft');
+  expect(draft.getAttribute('aria-keyshortcuts')).toBe('R');
+  expect(buttons[2]!.matches('[data-open-questions]')).toBe(true);
+  expect(buttons[2]!.getAttribute('aria-keyshortcuts')).toBe('Q');
+  // No pill or chip beside them: the counts live on the buttons.
+  expect(el.querySelector('[data-foot-status], [data-skip-chip], [data-draft-foot]') === null).toBe(true);
+  // Send is still described by the draft and the skip, as hidden text.
+  const text = buttons[0]!.getAttribute('aria-describedby')!.split(' ').map((i) => document.getElementById(i)?.textContent ?? '').join(' ');
+  expect(text).toContain('Draft, 1 pick');
+  expect(text).toContain('3 questions stay open');
+});
+
+test.skipIf(!hasDom)('after Skip them the button counts what Skip them counted, not the unanswered questions now (one that came after stays open); its name keeps the action items apart', async () => {
+  const { OpenQuestionsButton } = await import('./components/OpenQuestions');
+  const { questions } = threadOpenQuestions(sample());
+  const actions = threadOpenActions(sample());
+  const unanswered = questions.filter((q) => !q.picked).length;
+  expect(unanswered).toBe(3);
+  host = document.createElement('div');
+  host.className = 'pn-inbox';
+  document.body.appendChild(host);
+  act(() => {
+    root = createRoot(host!);
+    root.render(
+      <div data-foot-row="">
+        <div data-foot-buttons="">
+          <OpenQuestionsButton questions={questions} actions={actions} phone={false} measure={() => new Map()} onPick={() => {}} skip={{ count: 2, keepOpen: false, onToggle: () => {} }} />
+        </div>
+      </div>,
+    );
+  });
+  await settle();
+  const b = host.querySelector<HTMLElement>('[data-open-questions]')!;
+  expect(b.querySelector('[data-oq-words]')!.textContent).toBe('2 to skip');
+  expect(b.getAttribute('aria-label')).toBe('2 questions skipped when you send, 1 open action item');
+  // An action item that stopped the agent is not skipped: its Stopped stays.
+  const stopped = actions.map((x) => ({ ...x, action: { ...x.action, stopped: 'the publish' } }));
+  act(() => {
+    root!.render(
+      <div data-foot-row="">
+        <div data-foot-buttons="">
+          <OpenQuestionsButton questions={questions} actions={stopped} phone={false} measure={() => new Map()} onPick={() => {}} skip={{ count: 2, keepOpen: false, onToggle: () => {} }} />
+        </div>
+      </div>,
+    );
+  });
+  await settle();
+  expect(b.hasAttribute('data-oq-urgent')).toBe(true);
+  expect(b.getAttribute('aria-label')).toBe('2 questions skipped when you send, 1 open action item, Stopped');
 });
 
 test.skipIf(!hasDom)('only an action item open: the button counts it, and its list holds that item, then Re-ask', async () => {
@@ -701,7 +839,7 @@ function actionsSample(): InboxMessageWire[] {
 
 test.skipIf(!hasDom)("choosing an action item's row opens its folded message, scrolls to its checklist row, focuses and rings it", async () => {
   const el = await render(thread(actionsSample()));
-  expect(button()!.textContent?.trim()).toBe('1 question, 2 action items');
+  expect(button()!.textContent?.trim()).toBe('1 question, 2 action items· Holds up 1');
   const rowIn = (key: string) => el.querySelector<HTMLElement>(`[data-message-id="${M2}"] [data-action-card="${key}"]`);
   const second = actionsSample()[1]!.actions![1]!.key;
   // M2 is hidden behind the fold: its checklist is not drawn.
@@ -715,7 +853,7 @@ test.skipIf(!hasDom)("choosing an action item's row opens its folded message, sc
   await until(() => !!rowIn(second), 'the folded message to open');
   await until(() => rowIn(second)!.classList.contains('ib-q-target'), 'the ring on the checklist row');
   // Focus went to that row, not back to the button.
-  expect(document.activeElement).toBe(rowIn(second));
+  expectFocusOn(rowIn(second), 'the checklist row');
 });
 
 test.skipIf(!hasDom)('Escape closing the list never runs the jump a row would: nothing unfolds or rings, focus goes back to the button', async () => {
@@ -737,7 +875,7 @@ test.skipIf(!hasDom)('Escape closing the list never runs the jump a row would: n
   await settle();
   expect(el.querySelector(`[data-message-id="${M2}"] [data-action-card]`)).toBeNull();
   expect(el.querySelector('.ib-q-target')).toBeNull();
-  expect(document.activeElement).toBe(b);
+  expectFocusOn(b, 'the open questions button');
 });
 
 test.skipIf(!hasDom)('select mode chooses questions only: the action rows leave while it is on', async () => {
@@ -762,6 +900,7 @@ describe('the full-screen composer counts as the foot does', () => {
           to: 'Claude Code',
           value: '',
           onChange: () => {},
+          onLateVoice: () => {},
           onSend: () => {},
           sending: false,
           canSend: false,
@@ -957,11 +1096,12 @@ test.skipIf(!hasDom)('at rest: no Skip on any row; the last row is Re-ask and "S
   await renderLive({ initial: withM2Skipped(sample()) });
   await openList();
   expect(list()!.querySelector('[data-open-question-skip], .ib-oq-skip')).toBeNull();
-  // Every menu item: the four question rows, the action item's row, then Re-ask and "Skip…" on one last row.
+  // Every menu item: the four question rows, the action item's row, then Re-ask, "Skip…" and Work and decisions on one last row.
   const items = [...list()!.querySelectorAll<HTMLElement>('[role="menuitem"]')];
   const kindOf = (n: HTMLElement) =>
-    n.hasAttribute('data-reask') ? 'reask' : n.hasAttribute('data-open-questions-skip-mode') ? 'skip…' : n.hasAttribute('data-open-action') ? 'action' : 'row';
-  expect(items.map(kindOf)).toEqual(['row', 'row', 'row', 'row', 'action', 'reask', 'skip…']);
+    n.hasAttribute('data-skip-toggle') ? 'skip them' : n.hasAttribute('data-reask') ? 'reask' : n.hasAttribute('data-open-questions-skip-mode') ? 'skip…' : n.hasAttribute('data-open-questions-pane') ? 'pane' : n.hasAttribute('data-open-action') ? 'action' : 'row';
+  // First the skip row this Send's toggle (approval "reply-bar-pairs"), when picks wait and a question is unanswered.
+  expect(items.map(kindOf)).toEqual(['skip them', 'row', 'row', 'row', 'row', 'action', 'reask', 'skip…', 'pane']);
   expect(skipMode()!.textContent).toBe('Skip…');
   expect(skipMode()!.closest('.ib-oq-last') === reaskItem()!.closest('.ib-oq-last')).toBe(true);
   expect(document.getElementById(skipMode()!.getAttribute('aria-describedby')!)?.textContent).toBe('Choose questions to skip. Skips ride your next Send.');
@@ -1028,7 +1168,44 @@ test.skipIf(!hasDom)('"Skip…" enters select mode; ticks save nothing; "Skip 2"
   // The card ends as its own Skip leaves it; nothing was sent.
   await until(() => cardState(el).skip === 'Unskip', 'the card skipped from the list');
   expect(cardState(el)).toEqual(byCard.card);
-  expect(button()!.textContent?.trim()).toBe('4 questions, 1 action item');
+  // A saved skip is an answer in the draft: the button counts only the question still unanswered (approval
+  // "reply-bar-pairs"); the skipped rows stay listed, quiet.
+  expect(button()!.textContent?.trim()).toBe('1 question, 1 action item· Stopped');
+});
+
+test.skipIf(!hasDom)('back at rest after "Skip N", the place Apply had holds "Skip…", not Work and decisions: a second press there never opens the pane; the list opened again has it', async () => {
+  await renderLive();
+  await openList();
+  const lastItem = () => [...(list()?.querySelectorAll<HTMLElement>('.ib-oq-last [role="menuitem"]') ?? [])].at(-1) ?? null;
+  const paneItem = () => list()?.querySelector<HTMLElement>('[data-open-questions-pane]') ?? null;
+  expect(lastItem() === paneItem() && paneItem() !== null).toBe(true);
+  await press(skipMode()!);
+  await until(selecting, 'select mode');
+  await press(rowOf(M6)!);
+  await until(() => applyButton()!.textContent === 'Skip 1', 'the tick');
+  // Apply is the bar's last item, at the row's end.
+  expect([...list()!.querySelectorAll<HTMLElement>('.ib-oq-selbar [role="menuitem"]')].at(-1) === applyButton()).toBe(true);
+  await press(applyButton()!);
+  await until(() => !selecting() && !!skipMode(), 'back at rest');
+  await settle();
+  // The row's end is "Skip…" again, focused and the menu's one highlighted item; no way into the pane on this row.
+  expect(paneItem()).toBeNull();
+  expect(lastItem() === skipMode()).toBe(true);
+  expectFocusOn(skipMode(), '"Skip…" after Skip 1');
+  const highlighted = [...list()!.querySelectorAll('[data-highlighted]')];
+  expect(highlighted.length === 1 && highlighted[0] === skipMode()).toBe(true);
+  // The second press of a double click lands on what is there now: select mode again, never the pane.
+  await press(lastItem()!);
+  await until(selecting, 'select mode again');
+  expect(document.querySelector('[data-thread-pane]')).toBeNull();
+  await keyOn('Escape');
+  await until(() => !selecting() && !!skipMode(), 'back at rest after Escape');
+  expect(paneItem()).toBeNull();
+  await keyOn('Escape');
+  await until(() => !list(), 'the list closed');
+  // Opened again at rest: Work and decisions is back at the row's end.
+  await openList();
+  expect(lastItem() === paneItem() && paneItem() !== null).toBe(true);
 });
 
 test.skipIf(!hasDom)('Cancel and Escape drop the ticks; Escape leaves select mode before it closes the list', async () => {

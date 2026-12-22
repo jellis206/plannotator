@@ -146,25 +146,30 @@ export function createDebugRecorder(env: DebugRecorderEnv) {
       const started = now();
       const base = { id, method: (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase(), route: debugRoute(path) };
       const elapsed = () => ({ ...base, ms: now() - started });
+      // perfBreakdown.ts's view of it (debug on and listening only): how many others were out when it started.
+      const watch = watchRequest(path, open.size);
       const failed = (cause: unknown) => {
+        watch?.end(undefined);
         open.delete(id);
         const error = cause instanceof Error ? cause.name : 'Error';
         note(error === 'AbortError' ? 'req_abort' : 'req_fail', { ...elapsed(), error });
       };
       const answered = (response: Response) => {
         note('req_head', { ...elapsed(), status: response.status });
+        watch?.head();
         // A body that stalls is a stall too: the end is when the whole answer is in. Debug mode pays for the copy.
         void response
           .clone()
           .arrayBuffer()
-          .then(() => {
+          .then((body) => {
+            watch?.end(body.byteLength);
             open.delete(id);
             note('req_end', { ...elapsed(), status: response.status });
           }, failed);
       };
       note('req_start', base);
       open.add(id);
-      return { sent: { ...init, headers }, answered, failed, id };
+      return { sent: { ...init, headers }, answered, failed, id, watch };
     } catch {
       return null;
     }
@@ -178,6 +183,7 @@ export function createDebugRecorder(env: DebugRecorderEnv) {
       (response) => {
         try {
           request.answered(response);
+          if (request.watch) timeParse(response, request.watch);
         } catch {
           // The caller's answer stands; the log has what it has.
           open.delete(request.id);
@@ -198,6 +204,58 @@ export function createDebugRecorder(env: DebugRecorderEnv) {
   return { note, save, flush, flushWhenIdle, stop, tracked, openRequests: () => open.size, page };
 }
 
+/** A recorded request as perfBreakdown.ts follows it: its answer began, its whole body is in (bytes; undefined: failed), its JSON parsed. */
+export interface DebugRequestWatch {
+  head(): void;
+  end(bytes: number | undefined): void;
+  parsed(ms: number): void;
+}
+type RequestWatcher = (path: string, inFlight: number) => DebugRequestWatch | null;
+let requestWatcher: RequestWatcher | null = null;
+/** perfBreakdown.ts hears each recorded request while it listens (debug on). Returns the removal. */
+export function watchDebugRequests(watcher: RequestWatcher): () => void {
+  requestWatcher = watcher;
+  return () => {
+    if (requestWatcher === watcher) requestWatcher = null;
+  };
+}
+function watchRequest(path: string, inFlight: number): DebugRequestWatch | null {
+  try {
+    return requestWatcher?.(path, inFlight) ?? null;
+  } catch {
+    return null;
+  }
+}
+const timedAnswers = new WeakMap<Response, DebugRequestWatch>();
+/** A read whose body was taken whole into a new answer (apiBody.ts `wholeBody`): the new answer's parse is timed instead. */
+export function carryDebugTiming(from: Response, to: Response): void {
+  const watch = timedAnswers.get(from);
+  if (watch) timeParse(to, watch);
+}
+
+/**
+ * The parse of an answer timed, on a request perfBreakdown.ts follows: every read through api.ts takes the body with
+ * `text()` and parses it in the same step (apiError.ts `readJson`). The caller's `await` is registered on the body's
+ * promise before this one's microtask registers its own, so the second reaction runs right after the caller's step:
+ * the time between them is its `JSON.parse`. The caller gets the same text, or the same error, from the same read.
+ */
+function timeParse(response: Response, watch: DebugRequestWatch): void {
+  timedAnswers.set(response, watch);
+  const text = response.text.bind(response);
+  Object.defineProperty(response, 'text', {
+    configurable: true,
+    value: () => {
+      let handed = 0;
+      const read = text().then((body) => {
+        handed = performance.now();
+        return body;
+      });
+      queueMicrotask(() => void read.then(() => watch.parsed(performance.now() - handed), () => {}));
+      return read;
+    },
+  });
+}
+
 /** The path of a same-origin `/api/inbox/` url, else null. */
 function apiPath(url: string): string | null {
   try {
@@ -211,14 +269,134 @@ function apiPath(url: string): string | null {
 
 let recorder: ReturnType<typeof createDebugRecorder> | null = null;
 
+/** How often a recording window notes its memory (`mem`) and refreshes its alive marker. */
+export const DEBUG_MEMORY_MS = 30_000;
+const ALIVE_KEY = 'plannotator-inbox-debug-alive';
+
+/** What the address has open, ids only: the thread, the file and its view. Anything else in the hash stays out. */
+export function openRoute(hash: string): { thread?: string; file?: string; view?: string } {
+  const params = new URLSearchParams(hash.replace(/^#/, ''));
+  const id = (value: string | null) => (value && /^[A-Za-z0-9_]{1,64}$/.test(value) ? value : undefined);
+  const view = params.get('view');
+  return { thread: id(params.get('thread')), file: id(params.get('file')), view: view === 'full' || view === 'side' ? view : undefined };
+}
+
+/**
+ * The page's memory as the log may hold it, in whole MB: the JS heap in use and its limit where the browser tells
+ * (Chrome's `performance.memory`), and how many images and elements the page holds.
+ */
+export function debugMemory(): { heap?: number; heap_limit?: number; imgs?: number; nodes?: number } {
+  const memory = (globalThis.performance as unknown as { memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number } } | undefined)?.memory;
+  const mb = (bytes: number | undefined) => (typeof bytes === 'number' && Number.isFinite(bytes) ? Math.round(bytes / 1e6) : undefined);
+  const doc = typeof document === 'undefined' ? null : document;
+  return {
+    heap: mb(memory?.usedJSHeapSize),
+    heap_limit: mb(memory?.jsHeapSizeLimit),
+    imgs: doc ? doc.getElementsByTagName('img').length : undefined,
+    nodes: doc ? doc.getElementsByTagName('*').length : undefined,
+  };
+}
+
+type AliveMark = { page: string; at: number; thread?: string; file?: string; view?: string; heap?: number; imgs?: number };
+
+/**
+ * A crash breadcrumb. While a recording page lives, the tab's session storage says so (`mark`); a normal leave
+ * (`pagehide`, a refresh, a closed tab) takes it away (`clear`). A renderer that dies ("Aw, Snap") never hears
+ * `pagehide`, so the next page in the same tab finds the mark (`previous`) and logs `renderer_gone` with what the
+ * dead page had open and how big it had grown. Session storage is the tab's own: another tab never reads it.
+ */
+export function createAliveMarker(env: { storage: Storage | null; page: string; now?: () => number }) {
+  const now = env.now ?? Date.now;
+  return {
+    /** The mark a page that did not leave cleanly left behind, as a `renderer_gone` record's fields; null when none. */
+    previous(): Record<string, unknown> | null {
+      try {
+        const raw = env.storage?.getItem(ALIVE_KEY);
+        if (!raw) return null;
+        const mark = JSON.parse(raw) as AliveMark;
+        if (!mark || typeof mark.page !== 'string' || mark.page === env.page) return null;
+        const discarded = typeof document !== 'undefined' && (document as Document & { wasDiscarded?: boolean }).wasDiscarded === true;
+        return { last_page: mark.page, ms: typeof mark.at === 'number' ? now() - mark.at : undefined, thread: mark.thread, file: mark.file, view: mark.view, heap: mark.heap, imgs: mark.imgs, discarded };
+      } catch {
+        return null;
+      }
+    },
+    mark(route: { thread?: string; file?: string; view?: string }, memory: { heap?: number; imgs?: number } = {}): void {
+      try {
+        const mark: AliveMark = { page: env.page, at: now(), ...route, heap: memory.heap, imgs: memory.imgs };
+        env.storage?.setItem(ALIVE_KEY, JSON.stringify(mark));
+      } catch {
+        // No session storage: no breadcrumb.
+      }
+    },
+    clear(): void {
+      try {
+        env.storage?.removeItem(ALIVE_KEY);
+      } catch {
+        // Nothing to clear.
+      }
+    },
+  };
+}
+
+function aliveStorage(): Storage | null {
+  try {
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+function noteFirstProtocol(active: ReturnType<typeof createDebugRecorder>): void {
+  if (typeof PerformanceObserver === 'undefined') return;
+  const observer = new PerformanceObserver((list) => {
+    const entry = list
+      .getEntries()
+      .find((e) => (e as PerformanceResourceTiming).nextHopProtocol && e.name.startsWith(window.location.origin)) as PerformanceResourceTiming | undefined;
+    if (!entry) return;
+    observer.disconnect();
+    if (recorder === active) active.note('protocol', { protocol: entry.nextHopProtocol });
+  });
+  try {
+    observer.observe({ type: 'resource', buffered: true });
+  } catch {
+    // An engine without resource timing: the line stays without a protocol.
+  }
+}
+
 function listen(active: ReturnType<typeof createDebugRecorder>): void {
   const state = () => ({ state: document.visibilityState, online: navigator.onLine });
   const navigation = performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined;
-  active.note('page_load', { ...state(), protocol: navigation?.nextHopProtocol || undefined });
-  window.addEventListener('pageshow', (event) => active.note('page_show', { ...state(), persisted: event.persisted }));
+  const protocol = navigation?.nextHopProtocol || undefined;
+  active.note('page_load', { ...state(), protocol });
+  // A reload the server answered 304 (the page is cached with an ETag) has no protocol on its navigation entry:
+  // the first answer from the Inbox that came over the network says it instead.
+  if (!protocol) noteFirstProtocol(active);
+  const alive = createAliveMarker({ storage: aliveStorage(), page: active.page });
+  const gone = alive.previous();
+  if (gone) active.note('renderer_gone', gone);
+  const mark = () => alive.mark(openRoute(window.location.hash), debugMemory());
+  mark();
+  window.addEventListener('hashchange', mark);
+  window.addEventListener('pageshow', (event) => {
+    active.note('page_show', { ...state(), persisted: event.persisted });
+    if (event.persisted) mark();
+  });
   window.addEventListener('pagehide', () => {
     active.note('page_hide', { ...state(), open: active.openRequests() });
+    alive.clear();
     active.save();
+  });
+  // Memory every so often: when the tab dies, the last of these says how big it had grown.
+  const sampler = setInterval(() => {
+    if (recorder !== active) return;
+    active.note('mem', debugMemory());
+    mark();
+  }, DEBUG_MEMORY_MS);
+  whenDebugLogStops(() => {
+    clearInterval(sampler);
+    window.removeEventListener('hashchange', mark);
+    alive.clear();
   });
   document.addEventListener('visibilitychange', () => {
     active.note('visibility', state());

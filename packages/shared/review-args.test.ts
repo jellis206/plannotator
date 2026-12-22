@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { REVIEW_OPEN_DIFF_TYPES, formatIgnoredReviewWords, parseReviewArgs, resolveReviewTarget, withReviewDirectory } from "./review-args";
+import { parseAnnotateArgs } from "./annotate-args";
+import { resolveMarkdownFile } from "./resolve-file";
 import { mkdtempSync, mkdirSync, realpathSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
@@ -75,6 +77,17 @@ describe("parseReviewArgs", () => {
     expect(parseReviewArgs("--no-git-remote-check").errors).toEqual([]);
     expect("gitRemoteCheck" in parseReviewArgs("")).toBe(false);
     expect("gitRemoteCheck" in parseReviewArgs("--git")).toBe(false);
+  });
+
+  // The value is any word: whether it names a saved guide is the server's one
+  // check at start, so a file name reaches it and gets the id error there.
+  test("--guide takes the next word, once, and keeps the PR URL", () => {
+    expect(parseReviewArgs("--guide 1796127932478-harbor https://github.com/o/r/pull/7")).toMatchObject({ guide: "1796127932478-harbor", prUrl: "https://github.com/o/r/pull/7", errors: [] });
+    expect(parseReviewArgs(["--guide", "guide.json"])).toMatchObject({ guide: "guide.json", errors: [] });
+    expect("guide" in parseReviewArgs("")).toBe(false);
+    expect(parseReviewArgs("--guide").errors).toEqual(["Missing value for --guide"]);
+    expect(parseReviewArgs("--guide --json").errors).toContain("Missing value for --guide");
+    expect(parseReviewArgs("--guide a --guide b").errors).toEqual(["--guide may only be specified once"]);
   });
 
   test("--no-git-remote-check composes with the other review selectors", () => {
@@ -286,6 +299,8 @@ describe("review directory targets", () => {
     try {
       mkdirSync(join(root, "repo with spaces"));
       mkdirSync(join(root, "backend"));
+      mkdirSync(join(root, "myproject"));
+      mkdirSync(join(root, "src", "components"), { recursive: true });
       writeFileSync(join(root, "file"), "not a directory");
       symlinkSync(join(root, "repo with spaces"), join(root, "link"), "dir");
       run(root);
@@ -304,16 +319,55 @@ describe("review directory targets", () => {
       expect(target("backend", root).directory).toBe(join(root, "backend"));
       expect(target("~", root).directory).toBe(homedir());
       expect(target("", root)).toEqual({ ignored: [] });
-      expect(() => target("file", root)).toThrow("not a directory");
+      expect(() => target("file", root)).toThrow(
+        `${join(root, "file")} is a file, not a folder; nothing was opened.\n` +
+          "To comment on the file, run: plannotator annotate file\n" +
+          "To review the current project instead, run: plannotator review",
+      );
     });
   });
 
   test("a sole path-shaped typo fails loudly instead of reviewing the caller's repo", () => {
     withTree((root) => {
-      for (const input of ["./missing", "../missing", "missing/sub", "~/plannotator-missing-dir-xyz"]) {
-        expect(() => target(input, root)).toThrow("does not exist");
+      for (const input of ["./missing", "../missing", "missing/sub"]) {
+        expect(() => target(input, root)).toThrow(`No folder "${input}" in ${root}; nothing was opened.`);
       }
-      expect(() => target("./file", root)).toThrow("not a directory");
+      const home = join(homedir(), "plannotator-missing-dir-xyz");
+      expect(() => target("~/plannotator-missing-dir-xyz", root)).toThrow(`No folder at ${home}; nothing was opened.`);
+      expect(() => target("./file", root)).toThrow("is a file, not a folder");
+    });
+  });
+
+  test("a sole bare word that names no folder stops with commands that recover in one step", () => {
+    withTree((root) => {
+      // The reported case: a folder name that is not there must not review the caller's repo.
+      expect(() => target("myproj", root)).toThrow(
+        `No folder "myproj" in ${root}; nothing was opened.\n` +
+          "Did you mean myproject? Run: plannotator review myproject\n" +
+          "To review the current project instead, run: plannotator review",
+      );
+      expect(() => target("please", root)).toThrow(
+        `No folder "please" in ${root}; nothing was opened.\n` +
+          "To review another folder, run: plannotator review <path to an existing folder>\n" +
+          "To review the current project instead, run: plannotator review",
+      );
+      // Flags are not words: the folder is still the sole word.
+      expect(() => target("--diff-type uncommitted myproj", root)).toThrow("Did you mean myproject?");
+      expect(() => target("staged", root)).toThrow("run: plannotator review --diff-type staged");
+      expect(() => target("1483", root)).toThrow("pass its URL: plannotator review https://github.com/<owner>/<repo>/pull/1483");
+    });
+  });
+
+  test("did you mean: a typo'd segment is matched against its parent's folders, as typed", () => {
+    withTree((root) => {
+      expect(() => target("src/componnets", root)).toThrow("Did you mean src/components? Run: plannotator review src/components");
+      expect(() => target("./src/compnents/", root)).toThrow("Did you mean ./src/components?");
+      expect(() => target("srx/components", root)).toThrow("Did you mean src/components?");
+      expect(() => target(join(root, "backnd"), root)).toThrow(`Did you mean ${join(root, "backend")}?`);
+      expect(() => target('"repo with spacs/"', root)).toThrow('Run: plannotator review "repo with spaces"');
+      // A file is not offered as a folder, and a far name is not offered at all.
+      expect(() => target("fil/", root)).toThrow("To review another folder");
+      expect(() => target("zzzzzz", root)).toThrow("To review another folder");
     });
   });
 
@@ -341,7 +395,9 @@ describe("review directory targets", () => {
   test("prose that names no directory falls back to the invoking cwd (#1483)", () => {
     withTree((root) => {
       expect(target("please review my changes", root)).toEqual({ ignored: ["please", "review", "my", "changes"] });
-      expect(target("focus", root)).toEqual({ ignored: ["focus"] });
+      // A quoted sentence is one word, still prose; a sole bare word is a target.
+      expect(target('"please review my changes"', root)).toEqual({ ignored: ["please review my changes"] });
+      expect(() => target("focus", root)).toThrow('No folder "focus"');
       // In prose a bare word that happens to match a directory never hijacks
       // the review; a path-shaped word is the target.
       expect(target("please review backend", root)).toEqual({ ignored: ["please", "review", "backend"] });
@@ -366,5 +422,147 @@ describe("review directory targets", () => {
     expect(withReviewDirectory("Fix this", "/other/repo")).toContain("/other/repo\n\nFix this");
     expect(withReviewDirectory("", "/other/repo")).toBe("");
     expect(withReviewDirectory("Fix this")).toBe("Fix this");
+  });
+
+  function captureError(run: () => unknown): string {
+    try {
+      run();
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+    throw new Error("Expected call to throw");
+  }
+
+  // #5438: harness `@`-prefixed path references strip one leading `@` first,
+  // with fallback to literal `@`-prefixed files and folders.
+  test("strips @ reference prefix for directories, files, and missing-folder errors (#5438)", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "review-at-ref-")));
+    try {
+      mkdirSync(join(root, "repo with spaces"));
+      mkdirSync(join(root, "backend"));
+      mkdirSync(join(root, "myproject"));
+      mkdirSync(join(root, "docs", "superpowers", "plans"), { recursive: true });
+      writeFileSync(join(root, "file"), "not a directory");
+      writeFileSync(join(root, "docs", "superpowers", "plans", "plan.md"), "# Plan");
+
+      // Exact repro: @-prefixed file resolves to the stripped file and recommends annotate without @.
+      const planErr = captureError(() => target("@docs/superpowers/plans/plan.md", root));
+      expect(planErr).toContain(join(root, "docs", "superpowers", "plans", "plan.md"));
+      expect(planErr).toContain("plannotator annotate docs/superpowers/plans/plan.md");
+      expect(planErr).not.toContain("@docs/");
+
+      const fileErr = captureError(() => target("@file", root));
+      expect(fileErr).toContain(join(root, "file"));
+      expect(fileErr).toContain("plannotator annotate file");
+
+      // @-prefixed directories resolve to the stripped path.
+      expect(target("@docs/superpowers/plans", root)).toEqual({
+        directory: join(root, "docs", "superpowers", "plans"),
+        ignored: [],
+      });
+      expect(target("@backend", root)).toEqual({ directory: join(root, "backend"), ignored: [] });
+      expect(target('"@repo with spaces"', root)).toEqual({
+        directory: join(root, "repo with spaces"),
+        ignored: [],
+      });
+      expect(target("@~", root)).toEqual({ directory: homedir(), ignored: [] });
+
+      // Missing @-prefixed target reports the stripped path and suggests close folders.
+      const typoErr = captureError(() => target("@myproj", root));
+      expect(typoErr).toContain('"myproj"');
+      expect(typoErr).toContain("plannotator review myproject");
+
+      const missingHome = join(homedir(), "plannotator-missing-dir-xyz");
+      expect(captureError(() => target("@~/plannotator-missing-dir-xyz", root))).toContain(missingHome);
+      // Lone "@" has no stripped path to name and must not report an empty folder name.
+      expect(captureError(() => target("@", root))).toContain('"@"');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("respects literal @-prefixed folders and files and emits ./ recovery commands (#5438)", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "review-at-literal-")));
+    try {
+      mkdirSync(join(root, "backend"));
+      mkdirSync(join(root, "backend-a"));
+      mkdirSync(join(root, "backend-b"));
+      writeFileSync(join(root, "file"), "not a directory");
+      writeFileSync(join(root, "notes.md"), "# Plain notes");
+      mkdirSync(join(root, "@scope", "pkg"), { recursive: true });
+      mkdirSync(join(root, "@special"));
+      mkdirSync(join(root, "@backend"));
+      mkdirSync(join(root, "@backend-a"));
+      mkdirSync(join(root, "@backend-b"));
+      mkdirSync(join(root, "@file"));
+      writeFileSync(join(root, "@scope", "pkg", "README.md"), "# Pkg");
+      writeFileSync(join(root, "@notes.md"), "# Literal notes");
+
+      // Scoped-package-style literal folders and files resolve when stripped path does not exist.
+      expect(target("@scope/pkg", root)).toEqual({ directory: join(root, "@scope", "pkg"), ignored: [] });
+      expect(target("@special", root)).toEqual({ directory: join(root, "@special"), ignored: [] });
+
+      const scopedFileErr = captureError(() => target("@scope/pkg/README.md", root));
+      expect(scopedFileErr).toContain(join(root, "@scope", "pkg", "README.md"));
+      expect(scopedFileErr).toContain("plannotator annotate ./@scope/pkg/README.md");
+
+      // When both notes.md and @notes.md exist, @@notes.md targets @notes.md and
+      // recommends ./@notes.md so re-running annotate does not strip @ and open notes.md.
+      const shadowedFileErr = captureError(() => target("@@notes.md", root));
+      expect(shadowedFileErr).toContain(join(root, "@notes.md"));
+      expect(shadowedFileErr).toContain("plannotator annotate ./@notes.md");
+      expect(shadowedFileErr).not.toContain("plannotator annotate @notes.md");
+      expect(resolveMarkdownFile(parseAnnotateArgs("./@notes.md").filePath, root)).toEqual({
+        kind: "found",
+        path: join(root, "@notes.md"),
+      });
+
+      // Already-prefixed ./@notes.md is not double-prefixed.
+      const prefixedFileErr = captureError(() => target("./@notes.md", root));
+      expect(prefixedFileErr).toContain("plannotator annotate ./@notes.md");
+      expect(prefixedFileErr).not.toContain("././@notes.md");
+
+      // When both backend and @backend exist, @@backnd suggests ./@backend so
+      // re-running review opens @backend rather than stripping @ to open backend.
+      const shadowedDirErr = captureError(() => target("@@backnd", root));
+      expect(shadowedDirErr).toContain("plannotator review ./@backend");
+      expect(shadowedDirErr).not.toContain("plannotator review @backend");
+      expect(target("./@backend", root).directory).toBe(join(root, "@backend"));
+
+      // Multiple literal @ folder suggestions are each prefixed with ./.
+      const multiDirErr = captureError(() => target("@@backnd-", root));
+      expect(multiDirErr).toContain("./@backend-a");
+      expect(multiDirErr).toContain("./@backend-b");
+
+      // Reference-mode primacy when both folders exist; @@ or ./ selects the literal @ folder.
+      expect(target("@backend", root)).toEqual({ directory: join(root, "backend"), ignored: [] });
+      expect(target("@@backend", root)).toEqual({ directory: join(root, "@backend"), ignored: [] });
+      expect(target("./@backend", root)).toEqual({ directory: join(root, "@backend"), ignored: [] });
+
+      // When stripped is a file and literal is a folder, review opens the literal folder.
+      expect(target("@file", root)).toEqual({ directory: join(root, "@file"), ignored: [] });
+
+      // Multi-word prose: @-prefixed path-shaped dirs select; bare @mentions and files stay prose.
+      expect(target("look at @./backend please", root)).toEqual({
+        directory: join(root, "backend"),
+        ignored: ["look", "at", "please"],
+      });
+      expect(target("look at @scope/pkg please", root)).toEqual({
+        directory: join(root, "@scope", "pkg"),
+        ignored: ["look", "at", "please"],
+      });
+      expect(target("look at @. please", root)).toEqual({
+        directory: root,
+        ignored: ["look", "at", "please"],
+      });
+      expect(target("look at @scope/pkg/README.md please", root)).toEqual({
+        ignored: ["look", "at", "@scope/pkg/README.md", "please"],
+      });
+      expect(target("cc @backend please review", root)).toEqual({
+        ignored: ["cc", "@backend", "please", "review"],
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

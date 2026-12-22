@@ -25,6 +25,7 @@
 
 import { resolveReferenceLinks } from "./markdown-structure";
 import { cutText } from "./text-cut";
+import { inboxInlineMediaKind } from "./inbox-inline-media";
 // The grapheme-safe cuts, re-exported here: core's export map is checked against the published package, and the Inbox is what uses them.
 export { cutText, sliceText } from "./text-cut";
 // The subject of a thread the person starts: beside deriveInboxSubject, so the store and compose's preview share it.
@@ -55,14 +56,17 @@ import {
   type QuestionExportItem,
   type QuestionKind,
   type ParsedQuestion,
+  type QuestionChangeValue,
   questionLabelWithoutImage,
   questionChoiceWithoutRecommendedMarker,
   parseQuestionChoiceText,
 } from "./question-block";
+import { fencedLines } from "./question-details";
 import { INBOX_ROW_WAITS_MAX, INBOX_ROW_WAIT_ENTRY_MAX, INBOX_ROW_WAIT_HOLDS_MAX, INBOX_ROW_WAIT_TEXT_MAX, readInboxQuestionKind } from "./inbox-types";
 import type {
   InboxRowWait,
   InboxQuestionContract,
+  InboxQuestionScenarios,
   InboxQuestion,
   InboxQuestionFacts,
   InboxQuestionRecord,
@@ -97,23 +101,111 @@ export function inboxQuestionKeysWithRecommendedMarker(markdown: string): string
   return questionBlocksOf(markdown).flatMap(({ key, parsed }) => (parsed.recommendedMarker ? [key] : []));
 }
 
-/** Each question block of a body, parsed as the Inbox reads it. */
-function questionBlocksOf(markdown: string): { key: string; startLine: number; parsed: ParsedQuestion }[] {
+/** One question of a body worth a second look, in block order: `position` 1-based among the questions. */
+export type InboxQuestionToCheck =
+  | {
+      key: string;
+      position: number;
+      /** A pick-one or pick-several block (`:::question`, `:::question-multi`) with no choices, as written: the person answers in words. */
+      no_choices: string;
+    }
+  | {
+      key: string;
+      position: number;
+      /** A pick block with choices whose `Recommended:` line names none of them (issue #4132): the line as read, which the card shows as an extra answer of the agent's own. */
+      recommended_unmatched: string;
+    };
+
+/**
+ * The questions of a body that likely do not ask what the agent meant (the
+ * send result says so; the send goes through): a `:::question` or
+ * `:::question-multi` block with no choices, which the person answers in
+ * words (`no_choices`); and one with choices whose `Recommended:` line names
+ * none of them, read after the parser's numbered-choices rule had its turn
+ * (`recommended_unmatched`). (An `id:` label before the question line is no
+ * mistake: the parser reads the next line as the question and shows the
+ * label as context, see "Id label" in `./question-block`.) Pure; never throws.
+ */
+export function inboxQuestionsToCheck(markdown: string): InboxQuestionToCheck[] {
+  return questionBlocksOf(markdown).flatMap(({ key, parsed }, index): InboxQuestionToCheck[] => {
+    if (parsed.directiveKind === "question-text") return [];
+    if (parsed.choices.length === 0) return [{ key, position: index + 1, no_choices: `:::${parsed.directiveKind}` }];
+    if (parsed.suggestedText !== undefined && parsed.recommendation) return [{ key, position: index + 1, recommended_unmatched: parsed.recommendation }];
+    return [];
+  });
+}
+
+/**
+ * A prototype a body's questions name (approval "inbox-question-tradeoffs"):
+ * where it was written (the question's prompt, and the option's label, or
+ * null for the question's shared `Prototype:` line) and the target as
+ * written. `app` is an address with a scheme (`http://localhost:3000/…`, an
+ * app running on this computer, checked and probed at send); `file` is a
+ * path (an HTML file the message attaches).
+ */
+export interface PrototypeAppTarget {
+  target: string;
+  prompt: string;
+  label: string | null;
+}
+export interface PrototypeTarget extends PrototypeAppTarget {
+  kind: "app" | "file";
+}
+
+const SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+
+/** Every prototype a body's questions name, in block and choice order (the shared line first). Pure; never throws. */
+export function prototypeTargets(markdown: string): PrototypeTarget[] {
+  const out: PrototypeTarget[] = [];
+  for (const { parsed } of questionBlocksOf(markdown)) {
+    const named = [
+      ...(parsed.prototype ? [{ target: parsed.prototype.target, label: null }] : []),
+      ...parsed.choices.flatMap((choice) => (choice.prototype ? [{ target: choice.prototype.target, label: choice.label }] : [])),
+    ];
+    for (const { target, label } of named) out.push({ target, prompt: parsed.prompt, label, kind: SCHEME_RE.test(target) ? "app" : "file" });
+  }
+  return out;
+}
+
+/**
+ * The sounds and videos a body's questions show where the card draws only pictures (a picture choice, a `Shows:`
+ * sound, `Before:` / `After:`; a `Shows:` video plays), each with the question it is in, in block order. The card draws them as text, so the send
+ * result says so. Pure; never throws.
+ */
+export function inboxQuestionMedia(markdown: string): { key: string; prompt: string; src: string }[] {
+  const out: { key: string; prompt: string; src: string }[] = [];
+  const side = (value: QuestionChangeValue | undefined) => (value?.kind === "image" ? [value.src] : []);
+  const sides = (group: { before?: QuestionChangeValue; after?: QuestionChangeValue }) => [...side(group.before), ...side(group.after)];
+  for (const { key, parsed } of questionBlocksOf(markdown, false, true)) {
+    const sources = [
+      // A `Shows:` video plays from the "Look at" list however it is written; a sound written as a picture still does not.
+      ...(parsed.looks ?? []).flatMap((look) => (look.kind === "image" && inboxInlineMediaKind(look.src) === "audio" ? [look.src] : [])),
+      ...(parsed.change?.groups ?? []).flatMap(sides),
+      ...parsed.choices.flatMap((choice) => [...(choice.image ? [choice.image.src] : []), ...sides(choice), ...(choice.places ?? []).flatMap(sides)]),
+    ];
+    for (const src of new Set(sources)) if (inboxInlineMediaKind(src.replace(/[?#].*$/s, ""))) out.push({ key, prompt: parsed.prompt, src });
+  }
+  return out;
+}
+
+/** Each question block of a body (or an attached file, `frontmatter` as its viewer reads it), parsed as the Inbox reads it. */
+function questionBlocksOf(markdown: string, frontmatter = false, changeLines = false): { key: string; startLine: number; parsed: ParsedQuestion }[] {
   if (typeof markdown !== "string" || !markdown.includes(":::question")) return [];
   // Each block is read over the markdown with reference links resolved, as
   // the renderer reads it, so a prompt written with a reference link keeps
   // the key the card computes.
   const resolved = resolveReferenceLinks(markdown).split("\n");
   const out: { key: string; startLine: number; parsed: ParsedQuestion }[] = [];
-  for (const location of findQuestionBlocks(markdown, { frontmatter: false })) {
+  for (const location of findQuestionBlocks(markdown, { frontmatter })) {
     const lines = resolved
       .slice(location.startLine - 1, location.endLine)
       .join("\n")
       .replace(/\r\n?/g, "\n")
       .split("\n");
     const inner = lines.slice(1, CLOSE_RE.test(lines.at(-1) ?? "") && lines.length > 1 ? -1 : undefined);
-    // The Inbox records no decisions: a `Decision:` line is context.
-    const parsed = parseQuestionBlock(location.directiveKind, inner.join("\n"), { decisionLines: false });
+    // The Inbox records no decisions: a `Decision:` line is context. It reads the option lines
+    // (`Pros:`, `Cons:`, `Prototype:`; approval "inbox-question-tradeoffs").
+    const parsed = parseQuestionBlock(location.directiveKind, inner.join("\n"), { decisionLines: false, optionLines: true, ...(changeLines ? { changeLines: true } : {}) });
     if (parsed !== null) out.push({ key: location.key, startLine: location.startLine, parsed });
   }
   return out;
@@ -122,11 +214,13 @@ function questionBlocksOf(markdown: string): { key: string; startLine: number; p
 /**
  * The question blocks of a message body, in block order. A body is read like
  * a comment: no frontmatter. A body with no block (or none that parses)
- * answers [].
+ * answers []. An attached Markdown file (issue #2828) is read as its viewer
+ * reads it: `frontmatter: true` for a `.md` file, whose leading `--- … ---`
+ * block the viewer strips (lines stay the file's).
  */
-export function parseInboxQuestionBlocks(markdown: string): ParsedInboxQuestion[] {
+export function parseInboxQuestionBlocks(markdown: string, options: { frontmatter?: boolean } = {}): ParsedInboxQuestion[] {
   const out: ParsedInboxQuestion[] = [];
-  for (const { key, startLine, parsed } of questionBlocksOf(markdown)) {
+  for (const { key, startLine, parsed } of questionBlocksOf(markdown, options.frontmatter === true)) {
     const location = { key, startLine };
     const context = parsed.context.trim();
     out.push({
@@ -142,6 +236,10 @@ export function parseInboxQuestionBlocks(markdown: string): ParsedInboxQuestion[
           recommended: choice.recommended,
           settled: choice.settled,
           ...(choice.image ? { image: { alt: choice.image.alt, src: choice.image.src } } : {}),
+          ...(choice.pros ? { pros: [...choice.pros] } : {}),
+          ...(choice.cons ? { cons: [...choice.cons] } : {}),
+          ...(choice.prototype ? { prototype: prototypeFact(choice.prototype) } : {}),
+          ...(choice.standsFor ? { stands_for: choice.standsFor } : {}),
         })),
         aliases: parsed.choices.map((choice) => (choice.aliases?.length ? [...choice.aliases] : null)),
         recommendation: parsed.recommendation ?? null,
@@ -157,12 +255,57 @@ export function parseInboxQuestionBlocks(markdown: string): ParsedInboxQuestion[
 }
 
 /** The block's contract lines as the record keeps them (each only when present). */
-function contractFacts(parsed: Pick<ParsedQuestion, "stakes" | "shows" | "why" | "reversible">): InboxQuestionContract {
+/** A prototype as stored: the target as written, and the link's name when it has one. */
+function prototypeFact(prototype: { target: string; label?: string }): { target: string; label?: string } {
+  return { target: prototype.target, ...(prototype.label ? { label: prototype.label } : {}) };
+}
+
+/** A scenario table as stored and served: a deep copy, absent when malformed (a hand-edited record: a
+ *  missing list, a `null` column, row or cell, a word that is not a string). Never throws. */
+function scenariosFact(table: InboxQuestionScenarios | undefined): InboxQuestionScenarios | undefined {
+  const str = (v: unknown): v is string => typeof v === "string";
+  const obj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
+  if (!obj(table) || !Array.isArray(table.columns) || !Array.isArray(table.rows)) return undefined;
+  const { columns, rows } = table as { columns: unknown[]; rows: unknown[] };
+  if (!columns.every((c) => obj(c) && str(c.choice) && str(c.header))) return undefined;
+  const cellOk = (c: unknown) => obj(c) && str(c.verdict) && (c.detail === undefined || str(c.detail));
+  if (!rows.every((r) => obj(r) && str(r.situation) && Array.isArray(r.cells) && r.cells.every(cellOk))) return undefined;
   return {
+    columns: table.columns.map((c) => ({ choice: c.choice, header: c.header })),
+    rows: table.rows.map((r) => ({
+      situation: r.situation,
+      cells: r.cells.map((cell) => ({ verdict: cell.verdict, ...(cell.detail ? { detail: cell.detail } : {}) })),
+    })),
+  };
+}
+
+/** The things to look at as stored and served (copies): only when they say more than `shows` (two or more, or a reason). */
+function looksFact(looks: readonly NonNullable<InboxQuestionContract["looks"]>[number][] | undefined): Pick<InboxQuestionContract, "looks"> {
+  if (!looks?.length || (looks.length < 2 && !looks[0]!.why)) return {};
+  return {
+    looks: looks.map((look) => ({
+      kind: look.kind === "image" ? ("image" as const) : ("link" as const),
+      label: look.label,
+      src: look.src,
+      ...(typeof look.why === "string" && look.why ? { why: look.why } : {}),
+      ...(typeof look.at === "number" && Number.isFinite(look.at) ? { at: look.at } : {}),
+    })),
+  };
+}
+
+function contractFacts(parsed: Pick<ParsedQuestion, "stakes" | "shows" | "looks" | "why" | "reversible" | "goal" | "assumes" | "prototype" | "scenarios" | "standsFor">): InboxQuestionContract {
+  const scenarios = scenariosFact(parsed.scenarios);
+  return {
+    ...(scenarios ? { scenarios } : {}),
+    ...(parsed.prototype ? { prototype: prototypeFact(parsed.prototype) } : {}),
     ...(parsed.stakes ? { stakes: parsed.stakes } : {}),
     ...(parsed.shows ? { shows: { kind: parsed.shows.kind, label: parsed.shows.label, src: parsed.shows.src } } : {}),
+    ...looksFact(parsed.looks),
     ...(parsed.why ? { why: parsed.why } : {}),
     ...(parsed.reversible ? { reversible: { value: false as const, why: parsed.reversible.why ?? null } } : {}),
+    ...(parsed.goal ? { goal: parsed.goal } : {}),
+    ...(parsed.assumes?.length ? { assumes: [...parsed.assumes] } : {}),
+    ...(parsed.standsFor ? { stands_for: parsed.standsFor } : {}),
   };
 }
 
@@ -171,8 +314,16 @@ function wireContract(facts: InboxQuestionContract): InboxQuestionContract {
   return {
     ...(typeof facts.stakes === "string" && facts.stakes ? { stakes: facts.stakes } : {}),
     ...(facts.shows ? { shows: { ...facts.shows } } : {}),
+    ...looksFact(Array.isArray(facts.looks) ? facts.looks.filter((look) => typeof look?.src === "string" && typeof look.label === "string") : undefined),
     ...(typeof facts.why === "string" && facts.why ? { why: facts.why } : {}),
     ...(facts.reversible ? { reversible: { value: false as const, why: facts.reversible.why ?? null } } : {}),
+    ...(typeof facts.goal === "string" && facts.goal ? { goal: facts.goal } : {}),
+    ...(Array.isArray(facts.assumes) && facts.assumes.some((a) => typeof a === "string" && a)
+      ? { assumes: facts.assumes.filter((a): a is string => typeof a === "string" && a !== "") }
+      : {}),
+    ...(facts.prototype && typeof facts.prototype.target === "string" ? { prototype: prototypeFact(facts.prototype) } : {}),
+    ...(scenariosFact(facts.scenarios) ? { scenarios: scenariosFact(facts.scenarios)! } : {}),
+    ...(typeof facts.stands_for === "string" && facts.stands_for ? { stands_for: facts.stands_for } : {}),
   };
 }
 
@@ -198,13 +349,17 @@ export function isNegativeWaitValue(value: string): boolean {
  * The `Stopped:` and `Holds up:` lines of a block's context; the first of each
  * wins. A first `Stopped:` that is a bare negative (`Stopped: no`) decides
  * there is no stop; bare-negative `Holds up:` entries are dropped. The lines
- * stay in the context either way.
+ * stay in the context either way. A line inside a code fence is code, as on
+ * the card (question-details.ts `waitLines`).
  */
 function waitsOf(context: string): { stopped: string | null; holds_up: string[] } {
   let stopped: string | null = null;
   let sawStopped = false;
   let holdsUp: string[] | null = null;
-  for (const raw of context.split("\n")) {
+  const lines = context.split("\n");
+  const fenced = fencedLines(lines);
+  for (const [i, raw] of lines.entries()) {
+    if (fenced[i]) continue;
     const line = raw.trim();
     if (!sawStopped) {
       const match = STOPPED_RE.exec(line);
@@ -235,13 +390,16 @@ function waitsOf(context: string): { stopped: string | null; holds_up: string[] 
  */
 export function inboxQuestionState(
   record: Pick<InboxQuestionRecord, "answer" | "revision" | "sent_revision" | "superseded_by" | "set_aside"> &
-    Partial<Pick<InboxQuestionRecord, "kind" | "action_result">>,
+    Partial<Pick<InboxQuestionRecord, "kind" | "action_result" | "answered_in_reply" | "stand_in">>,
   threadResolved: boolean,
 ): InboxQuestionState {
   if (record.superseded_by) return "superseded";
+  if (record.answered_in_reply) return "answered_in_reply";
   // An action item the agent saw done itself is closed: nothing waits on the person, nothing is sent.
   if (record.kind === "action" && record.action_result?.by === "agent") return "closed";
   if (threadResolved || record.set_aside) return "closed";
+  // The worker's question it stands for was replaced or closed: nothing is left to answer here.
+  if (record.stand_in?.settled && record.stand_in.settled.state !== "answered") return "closed";
   if (record.kind === "action") {
     // An action item: open until the person's Done or Can't do it, "picked" while its
     // Undo window runs, "sent" once the reply carrying it is written.
@@ -256,8 +414,9 @@ export function inboxQuestionState(
 // Where a build through 0.28.26 may have joined a `Context:` line onto the
 // plain bullet above it: `Keep it pinned forever Context: an archived thread…`.
 // A build from before contract lines joined one (`Stakes:`, `Shows:`, `Why:`,
-// `Reversible:`) onto it the same way.
-const STORED_CONTEXT_SPLIT_RE = /\s+(?:[*_]{1,2})?(?:context|stakes|shows|why|reversible)(?:[*_]{1,2})?\s*:/gi;
+// `Reversible:`) onto it the same way, and one from before `Goal:` and
+// `Assumes:` joined those.
+const STORED_CONTEXT_SPLIT_RE = /\s+(?:[*_]{1,2})?(?:context|stakes|shows|why|reversible|goal|assumes)(?:[*_]{1,2})?\s*:/gi;
 
 /** A label holding `![` with no complete `![alt](src)` after it: what an older parser stored when a dash in the alt text split the label. */
 const UNCLOSED_IMAGE_RE = /!\[(?![^\]\n]*\]\([^)\n]+\))/;
@@ -334,6 +493,20 @@ function storedChoices(record: Pick<InboxQuestionRecord, "parsed">): QuestionCho
   });
 }
 
+/**
+ * Whether an answer is exactly what the stored question recommended: the rule the reply's "Answers" section marks
+ * `(recommended)` with, and the decision export's "Took the recommendation".
+ */
+export function inboxAnswerTookRecommendation(record: Pick<InboxQuestionRecord, "parsed">, answer: QuestionAnswer): boolean {
+  const recommended = record.parsed.choices.filter((c) => c.recommended).map((c) => c.label);
+  const suggested = record.parsed.suggested_text ?? undefined;
+  return isQuestionAnswered(answer) && isRecommendedQuestionAnswer(answer, recommended, suggested, {
+    ...(record.parsed.recommendation === null ? {} : { recommendation: record.parsed.recommendation }),
+    choiceLabels: record.parsed.choices.map((c) => c.label),
+    choiceAliases: storedChoices(record).map((c) => c.aliases),
+  });
+}
+
 /** The question as the wire serves it. */
 export function toInboxQuestion(record: InboxQuestionRecord, threadResolved: boolean): InboxQuestion {
   return {
@@ -342,7 +515,13 @@ export function toInboxQuestion(record: InboxQuestionRecord, threadResolved: boo
     kind: record.kind,
     prompt: record.prompt,
     context: record.parsed.context,
-    choices: record.parsed.choices.map((c) => ({ ...c, ...(c.image ? { image: { ...c.image } } : {}) })),
+    choices: record.parsed.choices.map((c) => ({
+      ...c,
+      ...(c.image ? { image: { ...c.image } } : {}),
+      ...(c.pros ? { pros: [...c.pros] } : {}),
+      ...(c.cons ? { cons: [...c.cons] } : {}),
+      ...(c.prototype ? { prototype: { ...c.prototype } } : {}),
+    })),
     recommendation: record.parsed.recommendation,
     suggested_text: record.parsed.suggested_text,
     stopped: record.stopped,
@@ -357,8 +536,9 @@ export function toInboxQuestion(record: InboxQuestionRecord, threadResolved: boo
     picked_at: record.picked_at,
     sent_reply_id: record.sent_reply_id,
     message_id: record.message_id,
-    superseded_by: record.superseded_by ? { message_id: record.superseded_by.message_id, key: record.superseded_by.key ?? null } : null,
+    superseded_by: record.superseded_by ? { message_id: record.superseded_by.message_id, key: record.superseded_by.key ?? null, ...(record.superseded_by.reason ? { reason: record.superseded_by.reason } : {}) } : null,
     set_aside_at: record.set_aside?.at ?? null,
+    ...(record.answered_in_reply ? { answered_in_reply: { ...record.answered_in_reply } } : {}),
     ...wireContract(record.parsed),
     ...(record.kind === "action"
       ? {
@@ -366,24 +546,86 @@ export function toInboxQuestion(record: InboxQuestionRecord, threadResolved: boo
           action_result: record.action_result ? { ...record.action_result } : null,
         }
       : {}),
+    ...(record.attachment ? { attachment: { ...record.attachment } } : {}),
+    ...(record.stand_in ? { stand_in: structuredClone(record.stand_in) } : {}),
+    ...(record.dont_ask ? { dont_ask: { ...record.dont_ask, rule: record.dont_ask.rule ? { ...record.dont_ask.rule, slots: [...record.dont_ask.rule.slots] } : null } } : {}),
   };
+}
+
+// ─────────────────────── Questions in attached files ───────────────────────
+
+/**
+ * The record key of a question inside an attached file (issue #2828): its key
+ * in the file when no question of the message has it yet, else the first
+ * free `-N` (N from 2) on the key the file's parser hashed. Every key keeps
+ * the shape `parseInboxSupersedeRef` reads (`q-<hash8>` with an optional
+ * `-N` of up to three digits), so the agent supersedes or replaces it like
+ * any other. `taken` holds the message's keys so far (its body's first);
+ * the key returned is added to it. Null when no free key is left (the
+ * question is not recorded, its card stays read-only).
+ */
+export function inboxFileQuestionKey(fileKey: string, taken: Set<string>): string | null {
+  if (!taken.has(fileKey)) {
+    taken.add(fileKey);
+    return fileKey;
+  }
+  const base = fileKey.replace(/-\d{1,3}$/, "");
+  for (let n = 2; n <= 999; n++) {
+    const key = `${base}-${n}`;
+    if (taken.has(key)) continue;
+    taken.add(key);
+    return key;
+  }
+  return null;
+}
+
+/** A question's place in its message: the body (null) or the attached file it is in. Sorted: the body first, then each file in the message's attachment order. */
+export function inboxQuestionPlace(q: { attachment?: { id: string } | null }): string | null {
+  return q.attachment?.id ?? null;
+}
+
+/**
+ * A message's questions in the order its places show them: the body's by
+ * position, then each attached file's by position, the files in the order
+ * they first appear in `list` (the store keeps them in the message's
+ * attachment order). Stable; a new array.
+ */
+export function inboxQuestionsInPlaceOrder<T extends { position: number; attachment?: { id: string } | null }>(list: readonly T[]): T[] {
+  const rank = new Map<string | null, number>([[null, 0]]);
+  for (const q of list) {
+    const place = inboxQuestionPlace(q);
+    if (!rank.has(place)) rank.set(place, rank.size);
+  }
+  return [...list].sort((a, b) => rank.get(inboxQuestionPlace(a))! - rank.get(inboxQuestionPlace(b))! || a.position - b.position);
 }
 
 // ─────────────────────────────── Superseding ───────────────────────────────
 
 // `q-` a question, `a-` an action item (an Inbox `:::action`).
-const SUPERSEDE_REF_RE = /^(msg_[0-9A-HJKMNP-TV-Z]{26})(?:\/((?:q|a)-[0-9a-f]{8}(?:-\d{1,3})?))?$/;
+const SUPERSEDE_REF_RE = /^(msg_[0-9A-HJKMNP-TV-Z]{26})(?:\/((?:q|a)-[0-9a-f]{8}(?:-\d{1,3})?)(?:@(\d{1,9}))?)?$/;
 
 /**
  * One id an agent supersedes with (send_message's `supersedes`, or a token of
  * a `Replaces:` line): `<message id>` (every open question of that message)
  * or `<message id>/<key>` (one). Null when it is neither.
+ *
+ * `<message id>/<key>@<revision>` supersedes the question only while it is still at that revision: once the person
+ * has picked, changed or answered it, the send is refused instead of losing their answer. The picture hint
+ * (`packages/server/inbox-question-pictures.ts`) names a question this way; null `revision` when the ref has none.
  */
-export function parseInboxSupersedeRef(value: unknown): { message_id: string; key: string | null } | null {
+export function parseInboxSupersedeRef(value: unknown): { message_id: string; key: string | null; revision: number | null } | null {
   if (typeof value !== "string") return null;
   const match = SUPERSEDE_REF_RE.exec(value.trim());
   if (!match) return null;
-  return { message_id: match[1]!, key: match[2] ?? null };
+  return { message_id: match[1]!, key: match[2] ?? null, revision: match[3] === undefined ? null : Number(match[3]) };
+}
+
+const BARE_KEY_RE = /^(?:q|a)-[0-9a-f]{8}(?:-\d{1,3})?$/;
+
+export function parseInboxBareKey(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const key = value.trim();
+  return BARE_KEY_RE.test(key) ? key : null;
 }
 
 /** A question that can still be superseded: one the person has not answered and sent. */
@@ -421,6 +663,19 @@ export function inboxQuestionWaitsForList(q: Pick<InboxQuestion, "state" | "kind
  */
 export function inboxQuestionWaitsOnPerson(q: Pick<InboxQuestion, "state" | "kind" | "orphaned">): boolean {
   return inboxQuestionWaitsForList(q) && readInboxQuestionKind(q.kind) !== "unknown";
+}
+
+/**
+ * Skipped on its card with no reply, so its agent has not been told: it waits on nobody, and its card stays usable (a
+ * note, a pick or Unskip opens it again as a draft). A Stopped one goes to its agent at once, so it never is.
+ */
+export function inboxSkipUntold(q: Pick<InboxQuestion, "state" | "answer" | "sent_reply_id" | "stopped">): boolean {
+  return q.state === "sent" && !!q.answer?.skipped && !q.sent_reply_id && !q.stopped;
+}
+
+/** Whether its card still takes an answer: open, in the draft, or skipped with its agent not told. */
+export function inboxStillAnswerable(q: Pick<InboxQuestion, "state" | "answer" | "sent_reply_id" | "stopped">): boolean {
+  return q.state === "open" || q.state === "picked" || inboxSkipUntold(q);
 }
 
 /**
@@ -569,7 +824,7 @@ function exportItem(record: InboxQuestionRecord, number: number): QuestionExport
  * 2026-10-21): every question it neither answers nor skips stays open, and
  * the reply says so, so the agent does not guess or ask again.
  */
-export function composeInboxReplyBody(input: {
+function composeReplyParts(input: {
   questions: readonly InboxQuestionRecord[];
   sent: readonly QuestionAnswer[];
   earlier: readonly QuestionAnswer[];
@@ -593,15 +848,18 @@ export function composeInboxReplyBody(input: {
   messages?: readonly InboxReplyMessageAnswers[];
   /** The message the reply answers (`reply_to`), for `messages`. */
   replyTo?: string;
-}): string {
+}): { head: string; stillOpen: string; section: string } {
   // Action items (`kind: "action"`) are reported in their own section ("Actions
   // you asked for"), never numbered or counted as questions here.
   const questionsOnly = <T extends { kind: string }>(list: readonly T[]): T[] => list.filter((q) => q.kind !== "action");
-  const groups: readonly InboxReplyMessageAnswers[] = (
+  const groups: readonly PlaceAnswers[] = (
     input.messages ?? [
       { message_id: input.questions[0]?.message_id ?? input.replyTo ?? "", questions: input.questions, sent: input.sent, earlier: input.earlier },
     ]
-  ).map((g) => ({ ...g, questions: questionsOnly(g.questions), sent: questionsOnly(g.sent), earlier: questionsOnly(g.earlier) }));
+  )
+    .map((g) => ({ ...g, questions: questionsOnly(g.questions), sent: questionsOnly(g.sent), earlier: questionsOnly(g.earlier) }))
+    // A message's questions inside an attached file (issue #2828) are answered in a group of their own, numbered as that file's cards.
+    .flatMap(splitByPlace);
   // The same rule as the answers section's "x of y answered" line
   // (formatQuestionAnswersSection): a pick, Other or text answers; a note
   // alone answers only a settled question; a skip that answers nothing is a
@@ -618,7 +876,9 @@ export function composeInboxReplyBody(input: {
   }
   const sentence = replySentence(answered, skipped);
   const sentGroups = groups.filter((g) => g.sent.length > 0);
-  const labelled = sentGroups.length > 1 || (sentGroups.length === 1 && input.replyTo !== undefined && sentGroups[0]!.message_id !== input.replyTo);
+  const labelled =
+    sentGroups.length > 1 ||
+    (sentGroups.length === 1 && (sentGroups[0]!.file !== null || (input.replyTo !== undefined && sentGroups[0]!.message_id !== input.replyTo)));
   let section = "";
   if (sentGroups.length === 1 && !labelled) {
     section = answersSection(sentGroups[0]!, 2);
@@ -626,7 +886,7 @@ export function composeInboxReplyBody(input: {
     // One section, a sub-heading per message: the agent can tell which "Q1" is which.
     const parts = sentGroups.flatMap((g) => {
       const body = answersSection(g, 3).replace(/^### [^\n]*\n\n/, "");
-      return body === "" ? [] : [`### Your message ${g.message_id}\n\n${body}`];
+      return body === "" ? [] : [`${answersGroupHeading(g)}\n\n${body}`];
     });
     if (parts.length > 0) section = `## ${QUESTION_ANSWERS_HEADING}\n\n${parts.join("\n\n")}`;
   }
@@ -636,7 +896,18 @@ export function composeInboxReplyBody(input: {
   const sentIds = new Set(groups.flatMap((g) => g.sent.map((a) => `${g.message_id}/${a.key}`)));
   const pool = questionsOnly(input.stillOpen ?? groups.flatMap((g) => g.questions)).filter((q) => !sentIds.has(`${q.message_id ?? ""}/${q.key}`));
   const stillOpen = sentGroups.length === 0 ? inboxStillOpenLine(pool) : inboxOtherStillOpenLine(pool);
-  return [sentence, words, stillOpen, section].filter((part) => part !== "").join("\n\n");
+  return { head: [sentence, words].filter((part) => part !== "").join("\n\n"), stillOpen, section };
+}
+
+export function composeInboxReplyBody(input: Parameters<typeof composeReplyParts>[0]): string {
+  const { head, stillOpen, section } = composeReplyParts(input);
+  return [head, stillOpen, section].filter((part) => part !== "").join("\n\n");
+}
+
+/** What `composeInboxReplyBody` puts before its still-open sentence, and that sentence ('' with none): how the store knows it wrote it, whatever the person typed. */
+export function inboxReplyStillOpenOf(input: Parameters<typeof composeReplyParts>[0]): { head: string; stillOpen: string } {
+  const { head, stillOpen } = composeReplyParts(input);
+  return { head, stillOpen };
 }
 
 /** One message a reply answers questions on (`composeInboxReplyBody`'s `messages`). */
@@ -645,6 +916,38 @@ export interface InboxReplyMessageAnswers {
   questions: readonly InboxQuestionRecord[];
   sent: readonly QuestionAnswer[];
   earlier: readonly QuestionAnswer[];
+}
+
+/** A group of the answers section: a message's body questions (`file` null), or its questions inside one attached file. */
+type PlaceAnswers = InboxReplyMessageAnswers & { file: InboxQuestionRecord["attachment"] | null };
+
+/** A file's name as one line of the reply (a name never holds a newline, but a reply's grammar must not break if one did). */
+const fileNameLine = (name: string): string => name.replace(/\s+/g, " ").trim() || "file";
+
+/**
+ * One message's questions split by where they were asked (issue #2828): the
+ * body's first, then each attached file's, in the order the store keeps them.
+ * Each answer goes with its question's place; one whose question is not
+ * listed stays with the body (as before).
+ */
+function splitByPlace(group: InboxReplyMessageAnswers): PlaceAnswers[] {
+  if (!group.questions.some((q) => q.attachment)) return [{ ...group, file: null }];
+  const places = new Map<string | null, PlaceAnswers>([[null, { message_id: group.message_id, questions: [], sent: [], earlier: [], file: null }]]);
+  const placeOfKey = new Map<string, string | null>();
+  for (const q of group.questions) {
+    const place = inboxQuestionPlace(q);
+    if (!places.has(place)) places.set(place, { message_id: group.message_id, questions: [], sent: [], earlier: [], file: q.attachment ?? null });
+    (places.get(place)!.questions as InboxQuestionRecord[]).push(q);
+    placeOfKey.set(q.key, place);
+  }
+  for (const a of group.sent) (places.get(placeOfKey.get(a.key) ?? null)!.sent as QuestionAnswer[]).push(a);
+  for (const a of group.earlier) (places.get(placeOfKey.get(a.key) ?? null)!.earlier as QuestionAnswer[]).push(a);
+  return [...places.values()].filter((p) => p.file === null || p.questions.length > 0);
+}
+
+/** A labelled group's heading: "### Your message <id>", or for an attached file's questions "### Your file <name>, attached to message <id>". */
+function answersGroupHeading(group: PlaceAnswers): string {
+  return group.file ? `### Your file ${fileNameLine(group.file.name)}, attached to message ${group.message_id}` : `### Your message ${group.message_id}`;
 }
 
 /** One message's "Answers to your questions" section, at a heading level (its questions numbered as its cards are). */
@@ -718,14 +1021,8 @@ export function composeInboxReaskBody(input: {
   if (input.answered.length > 0) {
     let section = `## ${QUESTION_ANSWERS_HEADING}\n\n`;
     for (const { record, answer } of input.answered) {
-      const recommended = record.parsed.choices.filter((c) => c.recommended).map((c) => c.label);
-      const suggested = record.parsed.suggested_text ?? undefined;
       section += `### ${record.prompt.replace(/\s+/g, " ").trim()} (${record.id})\n`;
-      section += formatQuestionAnswerLines(answer, { recommended: isQuestionAnswered(answer) && isRecommendedQuestionAnswer(answer, recommended, suggested, {
-        ...(record.parsed.recommendation === null ? {} : { recommendation: record.parsed.recommendation }),
-        choiceLabels: record.parsed.choices.map((c) => c.label),
-        choiceAliases: storedChoices(record).map((c) => c.aliases),
-      }) });
+      section += formatQuestionAnswerLines(answer, { recommended: inboxAnswerTookRecommendation(record, answer) });
       section += "\n";
     }
     lines.push("", section.trimEnd());
@@ -746,10 +1043,19 @@ export function inboxStillOpenLine(questions: readonly InboxQuestionRecord[]): s
   if (open === 0) return "";
   // Some were answered in an earlier reply: "No questions answered yet" would not be true.
   if (states.includes("sent")) {
-    return `No new answers in this reply; ${questionsWord(open)} ${open === 1 ? "is" : "are"} still open. Don't re-ask ${open === 1 ? "it" : "them"}; the person will answer in the Inbox.`;
+    return `No new answers in this reply; ${questionsWord(open)} ${open === 1 ? "is" : "are"} still open. Don't re-ask ${open === 1 ? "it" : "them"}; the person will answer in the Inbox. ${inboxStillOpenRevise(open)}`;
   }
-  if (open === 1) return "No question answered yet; it is still open. Don't re-ask it; the person will answer in the Inbox.";
-  return `No questions answered yet; all ${open} are still open. Don't re-ask them; the person will answer in the Inbox.`;
+  if (open === 1) return `No question answered yet; it is still open. Don't re-ask it; the person will answer in the Inbox. ${inboxStillOpenRevise(1)}`;
+  return `No questions answered yet; all ${open} are still open. Don't re-ask them; the person will answer in the Inbox. ${inboxStillOpenRevise(open)}`;
+}
+
+/**
+ * The still-open line's last sentence (words approved by the owner, 2026-11-29):"Don't re-ask" means the same question
+ * again, not a changed one. An agent that read only "Don't re-ask them" sent its revised designs with no question and
+ * left the old picture cards open above them, pointing at the old pictures. A changed question replaces the old one.
+ */
+export function inboxStillOpenRevise(open: number): string {
+  return `If your work changed ${open === 1 ? "it" : "one"} (new pictures, choices or words), ask the new version and put the old one's id in supersedes, so its card closes.`;
 }
 
 /**
@@ -764,13 +1070,17 @@ export function inboxOtherStillOpenLine(questions: readonly InboxQuestionRecord[
     return state === "open" || state === "picked";
   }).length;
   if (open === 0) return "";
-  if (open === 1) return "You have 1 other question open in this thread. It stays open; the person will answer it in the Inbox. Don't re-ask it.";
-  return `You have ${open} other questions open in this thread. They stay open; the person will answer them in the Inbox. Don't re-ask them.`;
+  if (open === 1) return `You have 1 other question open in this thread. It stays open; the person will answer it in the Inbox. Don't re-ask it. ${inboxStillOpenRevise(1)}`;
+  return `You have ${open} other questions open in this thread. They stay open; the person will answer them in the Inbox. Don't re-ask them. ${inboxStillOpenRevise(open)}`;
 }
 
-/** Matches `inboxStillOpenLine`'s and `inboxOtherStillOpenLine`'s line (one line of a reply body). */
+/**
+ * Matches `inboxStillOpenLine`'s and `inboxOtherStillOpenLine`'s line (one line of a reply body), with or without its
+ * last sentence (`inboxStillOpenRevise`): replies stored before it came have none. The phone keeps a copy
+ * (the iOS app's InboxCore, ReplyQuoteExcerpt.swift `stillOpen`).
+ */
 export const INBOX_STILL_OPEN_LINE =
-  /^(?:(?:No questions? answered yet|No new answers in this reply); .* still open\. Don't re-ask (?:it|them); the person will answer in the Inbox\.|You have \d+ other questions? open in this thread\. (?:It stays|They stay) open; the person will answer (?:it|them) in the Inbox\. Don't re-ask (?:it|them)\.)$/;
+  /^(?:(?:No questions? answered yet|No new answers in this reply); .* still open\. Don't re-ask (?:it|them); the person will answer in the Inbox\.|You have \d+ other questions? open in this thread\. (?:It stays|They stay) open; the person will answer (?:it|them) in the Inbox\. Don't re-ask (?:it|them)\.)(?: If your work changed (?:it|one) \(new pictures, choices or words\), ask the new version and put the old one's id in supersedes, so its card closes\.)?$/;
 
 const questionsWord = (n: number): string => `${n} question${n === 1 ? "" : "s"}`;
 
@@ -778,14 +1088,16 @@ const questionsWord = (n: number): string => `${n} question${n === 1 ? "" : "s"}
 export const INBOX_REPLY_SENTENCE_LINE = /^(?:Answered \d+ questions?(?:, skipped \d+)?|Skipped \d+ questions?)\.$/;
 
 const ANSWERS_SECTION_HEADING_LINE = `## ${QUESTION_ANSWERS_HEADING}`;
-const ANSWERS_GROUP_LINE = /^### Your message msg_[A-Za-z0-9]+$/;
+const ANSWERS_GROUP_LINE = /^### Your (?:message|file .+, attached to message) msg_[A-Za-z0-9]+$/;
 
 /**
  * Where a reply's "Answers to your questions" section that starts at line
  * `at` ends, read by the grammar `formatQuestionAnswersSection` and
  * `composeInboxReplyBody` write: the heading, a blank line, the "N of M
  * questions answered." line, a blank line, then `### …` blocks of answer
- * lines (`Answer…`, `- …`, `> …`, `Note…`, `Skipped…`), each ended by a blank
+ * lines (`Answer…`, `- …`, `> …`, `  > …` (a multi-line Other under its
+ * bullet), `Note…`, `Skipped…`, an answer's `**Attached images:**` /
+ * `**Attached files:**` heading over its `- [name] \`path\`` lines), each ended by a blank
  * line; or, for answers on several messages, `### Your message <id>`
  * sub-sections with the same grammar one level down. Returns the index of the
  * first line after it, or null when the text does not follow that grammar
@@ -817,7 +1129,7 @@ function answerBlocksEnd(lines: readonly string[], from: number, h: "###" | "###
     i += 1;
     let body = 0;
     while (i < lines.length && lines[i] !== "") {
-      if (!/^(Answer|Note|Skipped|- |> |>$)/.test(lines[i]!)) return null;
+      if (!/^(Answer|Note|Skipped|- |> |>$| {2}> | {2}>$|\*\*Attached (?:images|files):\*\*$)/.test(lines[i]!)) return null;
       i += 1;
       body += 1;
     }
@@ -908,13 +1220,19 @@ export function inboxSkipAnswer(record: { key: string; kind: QuestionKind; promp
   };
 }
 
+/** A question's name as the person sees it, numbered as its card ("Question 1 of N"): "Q1", or "A1" for an action item. */
+export function inboxQuestionLabel(q: Pick<InboxQuestionRecord, "position"> & { kind?: string }): string {
+  return `${q.kind === "action" ? "A" : "Q"}${q.position + 1}`;
+}
+
 /** Questions as `- Q1. <prompt>`, then action items as `- A1. <what to do>` (each numbered as its card). */
-function numberedLines(records: readonly (Pick<InboxQuestionRecord, "position" | "prompt"> & { kind?: string })[]): string[] {
-  const line = (prefix: string) => (q: Pick<InboxQuestionRecord, "position" | "prompt">) => `- ${prefix}${q.position + 1}. ${q.prompt.replace(/\s+/g, " ").trim()}`;
-  const byPosition = (a: { position: number }, b: { position: number }) => a.position - b.position;
+function numberedLines(records: readonly (Pick<InboxQuestionRecord, "position" | "prompt" | "attachment"> & { kind?: string })[]): string[] {
+  // A question inside an attached file is numbered as that file's cards, and says which file (issue #2828).
+  const line = (q: Pick<InboxQuestionRecord, "position" | "prompt" | "attachment"> & { kind?: string }) =>
+    `- ${inboxQuestionLabel(q)}. ${q.prompt.replace(/\s+/g, " ").trim()}${q.attachment ? ` (in your file ${fileNameLine(q.attachment.name)})` : ""}`;
   return [
-    ...records.filter((q) => q.kind !== "action").sort(byPosition).map(line("Q")),
-    ...records.filter((q) => q.kind === "action").sort(byPosition).map(line("A")),
+    ...inboxQuestionsInPlaceOrder(records.filter((q) => q.kind !== "action")).map(line),
+    ...inboxQuestionsInPlaceOrder(records.filter((q) => q.kind === "action")).map(line),
   ];
 }
 
@@ -926,9 +1244,25 @@ export const INBOX_SET_ASIDE_HEADING = "Set aside for now; don't wait on these:"
  * (approval 2026-10-11: "tells the asking agent once"): the heading, then
  * each question with its card number.
  */
-export function composeInboxSetAsideBody(questions: readonly (Pick<InboxQuestionRecord, "position" | "prompt"> & { kind?: string })[]): string {
+export function composeInboxSetAsideBody(questions: readonly (Pick<InboxQuestionRecord, "position" | "prompt" | "attachment"> & { kind?: string })[]): string {
   const lines = numberedLines(questions);
   return [INBOX_SET_ASIDE_HEADING, "", ...lines, "", "The person closed them unanswered in the Inbox. Ask again if you still need an answer to go on."].join("\n");
+}
+
+/**
+ * The Inbox's note to an agent whose open questions another session moved into its own thread and then archived
+ * this one (resolve_message's `moved_to`; the owner 2026-11-21: "The Inbox tells it, quietly"). Words approved
+ * 2026-11-22. `{from}` / `{to}`: the threads' names in quotes, `{from_id}` / `{to_id}` their ids (so the
+ * agent can read_thread the other), `{agent}` the session that moved them.
+ */
+export const INBOX_MOVED_NOTE_TEMPLATE =
+  "Your questions in {from} ({from_id}) were moved to another thread by {agent}: {to} ({to_id}). Don't wait on them here. The person answers there, and {agent} gets the answer.";
+
+/** INBOX_MOVED_NOTE_TEMPLATE filled in. A thread with no name reads "your thread" / "a thread". */
+export function composeInboxMovedNoteBody(v: { from: string | null; from_id: string; agent: string; to: string | null; to_id: string }): string {
+  const named = (name: string | null, none: string) => (name && name.trim() ? JSON.stringify(name.replace(/\s+/g, " ").trim()) : none);
+  const values: Record<string, string> = { from: named(v.from, "your thread"), from_id: v.from_id, agent: v.agent, to: named(v.to, "a thread"), to_id: v.to_id };
+  return INBOX_MOVED_NOTE_TEMPLATE.replace(/\{(from|from_id|agent|to|to_id)\}/g, (_, key: string) => values[key]!);
 }
 
 /** The first line of the note an Undo of Mark read sends once the agent was told. */
@@ -939,7 +1273,7 @@ export const INBOX_REOPENED_HEADING = "The person reopened these:";
  * not to wait on those questions: they are open again, and wait on the
  * person, so the agent must not go on as if they were set aside.
  */
-export function composeInboxReopenedBody(questions: readonly (Pick<InboxQuestionRecord, "position" | "prompt"> & { kind?: string })[]): string {
+export function composeInboxReopenedBody(questions: readonly (Pick<InboxQuestionRecord, "position" | "prompt" | "attachment"> & { kind?: string })[]): string {
   const lines = numberedLines(questions);
   return [INBOX_REOPENED_HEADING, "", ...lines, "", "They are open again in the Inbox; wait for the person's answer before you rely on them."].join("\n");
 }
@@ -954,9 +1288,12 @@ const SUBJECT_MAX = 120;
  * A thread the PERSON starts (compose) is named by
  * `derivePersonThreadSubject` instead (./inbox-thread-subject, re-exported
  * below): a short name, not the first 120 characters of a dictated paragraph.
+ * `picturesAsWords` (a paired cloud agent's message, whose pictures named by
+ * a path are never shown): a picture on a line reads as its alt text, and a
+ * line that is only pictures without words is passed over.
  */
-export function deriveInboxSubject(body: string, questions: readonly Pick<ParsedInboxQuestion, "prompt">[]): string | null {
-  const pick = questions[0]?.prompt ?? firstLine(body);
+export function deriveInboxSubject(body: string, questions: readonly Pick<ParsedInboxQuestion, "prompt">[], options: { picturesAsWords?: boolean } = {}): string | null {
+  const pick = questions[0]?.prompt ?? firstLine(body, options.picturesAsWords === true);
   if (!pick) return null;
   const plain = pick.replace(/^#+\s*/, "").replace(/[*_`]/g, "").replace(/\s+/g, " ").trim();
   if (!plain) return null;
@@ -964,10 +1301,55 @@ export function deriveInboxSubject(body: string, questions: readonly Pick<Parsed
   return cutText(plain, SUBJECT_MAX);
 }
 
-function firstLine(body: string): string | null {
+function firstLine(body: string, picturesAsWords = false): string | null {
   for (const raw of body.split("\n")) {
-    const line = raw.trim();
-    if (line && !line.startsWith(":::") && !line.startsWith("```")) return line;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith(":::") || trimmed.startsWith("```")) continue;
+    const line = picturesAsWords ? pictureWords(trimmed) : trimmed;
+    if (line) return line;
   }
   return null;
+}
+
+/**
+ * How much of a line `pictureWords` reads: the subject comes from its start, and its patterns backtrack on a long
+ * unclosed `![a](b` or `<img `, so a very long line never reaches them whole.
+ */
+const PICTURE_LINE_MAX = 4096;
+
+/** A line with each picture (`![alt](src)`, `<img alt src>`) read as its alt text, trimmed. */
+function pictureWords(input: string): string {
+  const line = input.length > PICTURE_LINE_MAX ? input.slice(0, PICTURE_LINE_MAX).replace(/[\uD800-\uDBFF]$/, "") : input;
+  return line
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_match, alt: string) => alt)
+    .replace(/<img\b[^>]*>/gi, (tag) => /\balt\s*=\s*["']([^"']*)["']/i.exec(tag)?.[1] ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// ─────────────────────── "Don't ask again" (InboxDontAsk) ───────────────────────
+
+/** A rule as one line: line breaks and runs of spaces folded, invisible format characters (bidi, zero-width) dropped, trimmed. */
+export function inboxRuleLine(text: string): string {
+  return text.replace(/\p{Cf}+/gu, "").replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ").replace(/\s+/g, " ").trim();
+}
+
+/** Whether an answer is one a rule can be made from: a pick, an Other answer or a text answer (never a skip). */
+export function inboxDontAskAnswered(answer: QuestionAnswer | null | undefined): boolean {
+  if (!answer || answer.skipped) return false;
+  return answer.selected.length > 0 || !!answer.other?.trim() || !!answer.text?.trim();
+}
+
+/**
+ * The rule the person's "Write it yourself" starts from: `<question> <answer>. Don't ask again.`, the question being
+ * the prompt's last sentence that asks (its whole words when none does; a colon after words that end bare).
+ */
+export function inboxDontAskDraft(prompt: string, answer: QuestionAnswer | null | undefined): string {
+  const said = [...(answer?.selected ?? []), answer?.other?.trim() ?? "", answer?.text?.trim() ?? ""].filter((part) => part !== "").join(", ");
+  const words = said.replace(/[.\s]+$/, "");
+  const line = inboxRuleLine(prompt);
+  const asks = line.split(/(?<=[.!?])\s+/).filter((sentence) => sentence.endsWith("?"));
+  const question = asks.at(-1) ?? line;
+  const lead = !words || /[.!?:]$/.test(question) ? question : `${question}:`;
+  return inboxRuleLine(`${lead} ${words ? `${words}. ` : ""}Don't ask again.`);
 }

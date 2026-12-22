@@ -12,10 +12,33 @@ import type { DiffFile } from './types';
  * Decision record: adr/decisions/007-portable-guided-reviews-20260815.md (D2).
  */
 
+/** The lines a guide `code:` link names (`#L24`, `#L24-L40`), 1-based on the file's new side; `end` equals `start` for one line. */
+export interface GuideRevealLines {
+  start: number;
+  end: number;
+}
+
 /** A "reveal this file" navigation event. `token` bumps per event so re-revealing the same path re-fires. */
 export interface GuideRevealTarget {
   path: string;
   token: number;
+  /** Scroll the file's diff to these lines and highlight them. Absent: the file's top. */
+  lines?: GuideRevealLines;
+}
+
+/** A "go to this chapter" navigation event (0-based `index`; "Everything else" is the index after the last chapter). */
+export interface GuideChapterRevealTarget {
+  index: number;
+  token: number;
+}
+
+/** A reveal as the guide chain hands it to one file's renderer. */
+export interface GuideFileScrollTarget {
+  filePath: string;
+  token: number;
+  lines?: GuideRevealLines;
+  /** Revealed for the host's active search match: the renderer takes the reader to the matched line itself. */
+  match?: boolean;
 }
 
 /** The host's active global-search match, if it has a search. */
@@ -32,7 +55,7 @@ export interface GuideActiveSearchMatch {
  */
 export interface GuideDiffRendererProps {
   files: DiffFile[];
-  fileScrollTarget: { filePath: string; token: number } | null;
+  fileScrollTarget: GuideFileScrollTarget | null;
   fileOrder: 'list';
   mountCollapsed: boolean;
   initialScrollPosition: number;
@@ -41,6 +64,13 @@ export interface GuideDiffRendererProps {
   /** The focused card is the keyboard/annotation target. */
   isActive: boolean;
   allowScrollChaining: true;
+  /**
+   * Passed only when the guide fits each file's box to its content (GuideView `fitFileHeights`): the renderer reports the
+   * height its content needs (AllFilesCodeView does). A renderer that ignores it keeps the estimated box.
+   */
+  onContentHeightChange?: (height: number) => void;
+  /** No scroller of its own: as tall as its content, against the page's scroller (a `fitFileHeights` host). */
+  scrollsWithPage?: boolean;
 }
 
 export interface GuideDiffRendererContext {
@@ -52,7 +82,12 @@ export interface GuideDiffRendererContext {
 export interface GuideGlobalComment {
   id: string;
   text: string;
+  /** The words of the guide's prose the comment was made on (selected in its overview or a chapter's text). */
+  quote?: string;
 }
+
+/** Where a block of the guide's prose sits: the overview's text, or a chapter's text. */
+export type GuideProseWhere = { kind: 'overview' } | { kind: 'chapter'; index: number; title: string };
 
 /**
  * A host that takes comments on the review (the Inbox, the review app) passes
@@ -87,7 +122,10 @@ export interface GuideHostValue<P extends object = Record<string, unknown>> {
   getDiffRendererProps: (context: GuideDiffRendererContext) => P;
   /** Host-owned reveal channel (sidebar/outline jumps). Optional — the chain falls back to a local channel. */
   revealFile?: GuideRevealTarget | null;
-  onRevealFile?: (path: string) => void;
+  /** `lines`: a guide `code:` link with a line; the host passes them back on `revealFile`. */
+  onRevealFile?: (path: string, lines?: GuideRevealLines) => void;
+  /** A jump to a chapter from the host's own controls (a chapters menu): the chapter unfolds; the host scrolls. */
+  revealChapter?: GuideChapterRevealTarget | null;
   /** Host-owned global search: the active match is routed to its chapter so an offscreen file mounts first. */
   activeSearchMatch?: GuideActiveSearchMatch | null;
   /**
@@ -105,15 +143,49 @@ export interface GuideHostValue<P extends object = Record<string, unknown>> {
    */
   renderOverviewDiagram?: (diagram: GuideOverviewDiagram) => React.ReactNode | null;
   /**
+   * Draws a chapter's diagram (format version 5) at the top of the chapter's
+   * code pane, full width, above its first file (approval
+   * "guide-chapter-diagrams", placement A), under a "Diagram" header that
+   * folds it. The chain caps the drawing's box at 320px (the canvas fits the
+   * drawing inside it; Expand opens it full size). `index` is the chapter's
+   * 0-based place, for a drawing id unique on the page. Absent, or answering
+   * null: the chapter shows as it would with no diagram (never its source,
+   * never a note).
+   */
+  renderChapterDiagram?: (diagram: GuideOverviewDiagram, index: number) => React.ReactNode | null;
+  /**
+   * Where a chapter diagram's fold is kept, so it stays folded when the guide
+   * opens again (the review app: its cookie storage, which outlives its random
+   * ports). Absent: the browser's localStorage; with neither, the fold lasts
+   * while the page is open.
+   */
+  diagramFoldStore?: { getItem: (key: string) => string | null; setItem: (key: string, value: string) => void };
+  /**
+   * Draw every chapter diagram folded, its "Diagram" header closed, whatever the fold store says (the Inbox's
+   * Chapter diagrams switch off). One click opens it for this view; the store is not written, so the person's own
+   * folds are as they were when the switch is on again. Absent: the store decides.
+   */
+  chapterDiagramsFolded?: boolean;
+  /**
+   * A picture slot under the title when the guide's overview has no diagram.
+   * Answering null (or absent) leaves the guide exactly as it is.
+   */
+  renderOverviewFigure?: () => React.ReactNode | null;
+  /**
+   * The review's own actions on the title's line, ahead of Global comment (GuideView `threadHeading`). No other
+   * heading draws them. Answering null (or absent) adds nothing.
+   */
+  renderHeadActions?: () => React.ReactNode | null;
+  /**
    * A control the host raises in a small tab out of a section card's top-right
-   * edge (the Inbox: its Split | Unified switch on the first card). Called with
+   * edge (the Inbox: its Split | Unified switch). Called with
    * each card's index (the "Everything else" card's is the number of
    * sections); answering null (or absent) leaves that card exactly as it is.
    * The card draws the tab in its own background and border, only as wide as
    * the control; the host draws only the control. The tab assumes the guide
    * sits on `--background`, as it does in every host.
    */
-  renderSectionTab?: (index: number) => React.ReactNode | null;
+  renderSectionTab?: (index: number, card: { folded: boolean; diffs: number; title: string }) => React.ReactNode | null;
   /**
    * Controls a host draws on a file card's summary row, at its right (the VS
    * Code extension: Open in editor, Diff). Answering null (or absent) leaves
@@ -129,8 +201,7 @@ export interface GuideHostValue<P extends object = Record<string, unknown>> {
   renderSectionFooter?: (index: number) => React.ReactNode | null;
   /**
    * A section card's file column when the chapter has no files in the diff (a
-   * guide written before the change exists: Shape's Code view lists the files
-   * each step plans). Called with the card's index; answering null (or
+   * guide written before the change exists, whose steps plan files). Called with the card's index; answering null (or
    * absent) shows the usual "No chapter files in the current diff".
    */
   renderSectionEmpty?: (index: number) => React.ReactNode | null;
@@ -142,10 +213,38 @@ export interface GuideHostValue<P extends object = Record<string, unknown>> {
    */
   renderLink?: (href: string, label: React.ReactNode, key: string | number) => React.ReactNode | null;
   /**
+   * Wraps a block of the guide's prose (the overview's text, a chapter's text)
+   * as it is drawn, its own box included: the review app lays its
+   * select-to-comment over it. A wrapper that adds no box of its own
+   * (`display: contents`) keeps the layout exactly as it is. Answering null
+   * (or absent) leaves the prose exactly as it is.
+   */
+  renderProse?: (prose: React.ReactNode, where: GuideProseWhere) => React.ReactNode | null;
+  /**
    * Global comments: comments on the whole review, not a line or a file.
    * Absent (guides.show, the VS Code reader): no button and no list.
    */
   globalComments?: GuideGlobalComments;
+  /**
+   * The layout the host's renderer draws, for a content-fit box's first estimate (GuideView `fitFileHeights`):
+   * Split pairs a removed line with an added one on one row. Absent: counted as Unified (an over-estimate in Split,
+   * which the renderer's measured height then corrects).
+   */
+  diffStyle?: 'split' | 'unified';
+  /** The renderer can read a changed file's whole text: it draws an arrow row after the last hunk. For the same estimate. */
+  opensWholeFiles?: boolean;
+  /**
+   * Files sit flush, edge to edge (the Inbox's PR page): a content-fit box has no border, padding or corner of its own,
+   * and holds exactly its renderer's height, so one file's header meets the last code row of the file above. Absent:
+   * the bordered box, as before.
+   */
+  flushFiles?: boolean;
+  keepsFileOrder?: boolean;
+  /**
+   * Fold or open every file's diff at once (a host bar's Collapse all). Each new `token` applies `collapsed` to every
+   * card again; a file folded or opened by hand after that keeps its own state. Absent: each card keeps its own.
+   */
+  collapseAll?: { collapsed: boolean; token: number };
 }
 
 // The context erases the renderer's extra-prop generic; hosts recover typing at the provider site.

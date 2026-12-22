@@ -10,33 +10,32 @@
  * is saved and the thread's box holds it; typed in the box the card shows
  * it); the card's minimize gathers it with the toolbar into the corner control,
  * as Hide (») does, kept across files, and one press brings both back with
- * focus where it was; an HTML page is Reply only; Send from
+ * focus where it was; an HTML page offers Comment and Reply too; Send from
  * the card refuses as the thread's Send does (nothing to send, the server
  * refusing) and keeps the words, and a Send that goes clears them and the
  * draft while full screen stays. Files: the Reply tab's paperclip (the reply
- * box's, first in its toolbar; none on the Comment tab), a paste and a drop on
+ * box's, first in its toolbar; not the Comment tab's own), a paste and a drop on
  * the card attach to the reply box's own files, shown in both places, and the
  * card's Send carries them.
  *
  * DOM-gated: runs under DOM_TESTS=1 (happy-dom), from tests/dom-test-list.txt.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { NO_BROWSER } from '../../tests/helpers/no-browser';
+import { expectFocusOn } from '../../tests/helpers/focus';
+import { SERVER_SCRIPT } from '../../tests/helpers/inbox-dom-server-script';
 
 const hasDom = typeof document !== 'undefined';
 const { InboxApp } = (hasDom ? await import('./App') : {}) as typeof import('./App');
 const { resetComposerState } = (hasDom ? await import('./fullScreenComposer') : {}) as typeof import('./fullScreenComposer');
 const { getShortcutPlatform } = (hasDom ? await import('@plannotator/ui/shortcuts') : {}) as typeof import('@plannotator/ui/shortcuts');
 
-setDefaultTimeout(30_000);
-
-const SERVER_SCRIPT = resolve(import.meta.dir, '../../tests/helpers/inbox-dom-server.ts');
 const VIEW_COOKIE = 'plannotator-inbox-file-view';
 
 type World = { project: string; openIn: { thread: string; ids: Record<string, string> } };
@@ -67,12 +66,13 @@ function loopback(path: string, method = 'GET', body?: string | Buffer, headers:
   });
 }
 
-const TESTS = 14;
+const TESTS = 16;
 
 const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452000000020000000308060000009d74c6e10000000d49444154789c636060000000040001f61738550000000049454e44ae426082', 'hex');
 const image = (name: string) => new File([PNG], name, { type: 'image/png' });
 
 /** The window's upload (api.ts uploadFile): an XMLHttpRequest, carried over loopback with the file's bytes. */
+let uploadsHeld: Promise<void> | null = null;
 class LoopbackXhr {
   status = 0;
   responseText = '';
@@ -93,6 +93,7 @@ class LoopbackXhr {
   send(file: Blob) {
     void (async () => {
       const bytes = Buffer.from(await file.arrayBuffer());
+      await uploadsHeld;
       const answer = await loopback(this.path, 'POST', bytes, { 'Content-Type': 'application/octet-stream' });
       if (this.aborted) return;
       this.upload.onprogress?.({ loaded: bytes.length, total: bytes.length, lengthComputable: true });
@@ -308,7 +309,7 @@ test.skipIf(!hasDom)('the tabs switch between the image’s comment row and the 
   expect(radio('reply').getAttribute('aria-checked')).toBe('true');
   // The comment row stays drawn, hidden (its words are kept): the reply field shows.
   expect(card()!.querySelector('[data-image-composer]')!.closest('[hidden]')).not.toBeNull();
-  expect(document.activeElement).toBe(replyField());
+  expectFocusOn(replyField(), "the card's reply field");
   // Empty: Send is dimmed.
   expect(card()!.querySelector<HTMLButtonElement>('[data-fcomp-send]')!.disabled).toBe(true);
 
@@ -326,7 +327,7 @@ test.skipIf(!hasDom)('the card’s reply is the thread’s one draft: typed in t
   await until(async () => (await draftOnServer()) === 'Keep the footer, pad the form.', 'the draft saved');
   // The thread's box opened behind full screen with the same words, without taking focus from the card.
   expect(threadBox()?.value).toBe('Keep the footer, pad the form.');
-  expect(document.activeElement).toBe(replyField());
+  expectFocusOn(replyField(), "the card's reply field");
   expect(card()!.querySelector<HTMLButtonElement>('[data-fcomp-send]')!.disabled).toBe(false);
 
   type(threadBox()!, 'Keep the footer, pad the form by 96 px.');
@@ -339,6 +340,7 @@ const toolsState = () => host!.querySelector('[data-attachment-pane]')!.getAttri
 
 test.skipIf(!hasDom)('the card’s minimize is the toolbar’s »: card and toolbar gather into the corner control (focus on it), across files; one press brings both back with focus in the card’s field', async () => {
   await renderFull('page.html');
+  await click(radio('reply'));
   expect(card()!.querySelector('[data-fcomp-minimize]')!.getAttribute('aria-label')).toBe('Hide tools');
   await click(card()!.querySelector<HTMLButtonElement>('[data-fcomp-minimize]')!);
   // One gather: the card and the toolbar both go (inert), no pill of its own.
@@ -346,7 +348,7 @@ test.skipIf(!hasDom)('the card’s minimize is the toolbar’s »: card and tool
   expect(card()!.inert).toBe(true);
   expect(host!.querySelector<HTMLElement>('[data-full-view-bar]')!.inert).toBe(true);
   expect(pill()).toBeNull();
-  expect(document.activeElement).toBe(corner());
+  expectFocusOn(corner(), 'the corner control');
   expect(corner()!.inert).toBe(false);
 
   // One press on the corner control: everything is back, focus where the person left (the card's field).
@@ -354,7 +356,7 @@ test.skipIf(!hasDom)('the card’s minimize is the toolbar’s »: card and tool
   expect(toolsState()).toBe('pinned');
   expect(card()!.inert).toBe(false);
   expect(host!.querySelector<HTMLElement>('[data-full-view-bar]')!.inert).toBe(false);
-  expect(document.activeElement).toBe(replyField());
+  expectFocusOn(replyField(), "the card's reply field");
 
   // Words waiting: the corner control says so (words, no dot).
   type(replyField()!, 'A draft.');
@@ -371,11 +373,13 @@ test.skipIf(!hasDom)('the card’s minimize is the toolbar’s »: card and tool
   expect(card()!.inert).toBe(false);
 });
 
-test.skipIf(!hasDom)('Hide (») takes the card out with the toolbar: inert until one press on the corner control; an HTML page is Reply only', async () => {
+test.skipIf(!hasDom)('Hide (») takes the card out with the toolbar: inert until one press on the corner control; an HTML page offers Comment and Reply, Comment first', async () => {
   await renderFull('page.html');
-  // HTML: no tabs, the reply field.
-  expect(card()!.querySelector('[role="radiogroup"]')).toBeNull();
-  expect(card()!.textContent).toMatch(/Reply to /);
+  // HTML: both tabs, as on an image; Comment picked (no reply draft waits), its field the page's own row.
+  expect(card()!.querySelector('[role="radiogroup"]')).not.toBeNull();
+  expect(radio('comment').getAttribute('aria-checked')).toBe('true');
+  expect(card()!.querySelector('[data-html-page-comment] textarea')).not.toBeNull();
+  await click(radio('reply'));
   expect(replyField()).not.toBeNull();
 
   expect(card()!.inert).toBe(false);
@@ -386,7 +390,7 @@ test.skipIf(!hasDom)('Hide (») takes the card out with the toolbar: inert until
   await until(() => host!.querySelector('[data-full-view-dock]')?.getAttribute('data-bar') === 'pinned', 'the tools back');
   expect(card()!.inert).toBe(false);
   // Back from », focus lands on » again.
-  expect(document.activeElement).toBe(host!.querySelector('[data-full-view-hide]'));
+  expectFocusOn(host!.querySelector('[data-full-view-hide]'), 'Hide tools (»)');
 });
 
 /** The platform's own ⌘⇧X (the html-annotate scope's Hide / Show tools). */
@@ -397,13 +401,12 @@ test.skipIf(!hasDom)('⌘⇧X with focus on a button of the card: focus goes to 
   await renderFull('page.html');
   const minimize = card()!.querySelector<HTMLButtonElement>('[data-fcomp-minimize]')!;
   act(() => minimize.focus());
-  expect(document.activeElement).toBe(minimize);
   await act(async () => {
     minimize.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...toolsChord() }));
   });
   expect(toolsState()).toBe('tucked');
   expect(card()!.inert).toBe(true);
-  expect(document.activeElement).toBe(corner());
+  expectFocusOn(corner(), 'the corner control');
 
   // Gathered by ⌄, then brought back by the chord from the page (focus not on the corner control): that gather is
   // forgotten, so » and a press on the corner control put focus back on », not in the card's field.
@@ -419,7 +422,7 @@ test.skipIf(!hasDom)('⌘⇧X with focus on a button of the card: focus goes to 
   await click(hide);
   expect(toolsState()).toBe('tucked');
   await click(corner()!);
-  expect(document.activeElement).toBe(hide);
+  expectFocusOn(hide, 'Hide tools (»)');
 });
 
 test.skipIf(!hasDom)('Send from the card refuses as the thread’s Send does: nothing to send, or the server refusing; the words stay, full screen stays', async () => {
@@ -441,6 +444,40 @@ test.skipIf(!hasDom)('Send from the card refuses as the thread’s Send does: no
   expect(await draftOnServer()).toBe('Ship it on Friday.');
   expect(host!.querySelector('[data-attachment-pane][data-full-view]')).not.toBeNull();
   expect(replyField()!.readOnly).toBe(false);
+});
+
+test.skipIf(!hasDom)('a second Send soon after the first: the card says "Sent to" again only once the second went', async () => {
+  await renderFull('shot.png');
+  await click(radio('reply'));
+  const sendWords = async (words: string) => {
+    type(replyField()!, words);
+    await until(async () => (await draftOnServer()) === words, 'the draft saved');
+    await click(card()!.querySelector<HTMLButtonElement>('[data-fcomp-send]')!);
+  };
+  const said = () => card()!.querySelector('[data-fcomp-sent]') !== null;
+  await sendWords('This one reads best.');
+  await until(said, 'the first Sent line');
+  const real = globalThis.fetch;
+  let release = () => {};
+  const held = new Promise<void>((done) => (release = done));
+  let out = false;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith('/reply') && init?.method === 'POST') {
+      out = true;
+      await held;
+    }
+    return real(input, init);
+  }) as typeof fetch;
+  try {
+    await sendWords('Or this one.');
+    await until(() => out, 'the second Send out');
+    expect([replyField()!.value, said()]).toEqual(['', false]);
+    release();
+    await until(said, 'the second Sent line');
+  } finally {
+    release();
+    globalThis.fetch = real;
+  }
 });
 
 test.skipIf(!hasDom)('a Send from the card goes: the words leave the card and the draft, full screen stays and the card says it went', async () => {
@@ -489,9 +526,9 @@ test.skipIf(!hasDom)('the chord on the card (a tab, off the field) sends the rep
   expect(host!.querySelector('[data-attachment-pane][data-full-view]')).not.toBeNull();
 });
 
-test.skipIf(!hasDom)('the paperclip: none on the Comment tab, first in the Reply tab’s toolbar; a chosen file is the thread box’s file too, and the card’s Send carries it', async () => {
+test.skipIf(!hasDom)('the reply’s paperclip: not on the Comment tab, first in the Reply tab’s toolbar; a chosen file is the thread box’s file too, and the card’s Send carries it', async () => {
   await renderFull('shot.png');
-  // A comment takes no files: no paperclip with the image's comment row.
+  // The reply's paperclip is not on the Comment tab (the comment has its own: commentBoxFiles.test.tsx).
   expect(clip()).toBeNull();
   await click(radio('reply'));
   // The reply box's own button, first in the card's toolbar, named, the card's 30 px button.
@@ -500,7 +537,10 @@ test.skipIf(!hasDom)('the paperclip: none on the Comment tab, first in the Reply
   const label = input.closest('label')!;
   expect(label.getAttribute('aria-label')).toBe('Attach files');
   expect(label.classList.contains('ib-fvb')).toBe(true);
-  expect(card()!.querySelector('[data-fcomp-foot]')!.firstElementChild!.contains(label)).toBe(true);
+  // Round 3: Send first in the reply's row, the paperclip after it.
+  const foot = card()!.querySelector('[data-fcomp-foot]')!;
+  expect(foot.firstElementChild!.hasAttribute('data-fcomp-send')).toBe(true);
+  expect(foot.contains(label)).toBe(true);
   // Nothing written yet: Send is dimmed.
   expect(card()!.querySelector<HTMLButtonElement>('[data-fcomp-send]')!.disabled).toBe(true);
 
@@ -531,9 +571,33 @@ test.skipIf(!hasDom)('the paperclip: none on the Comment tab, first in the Reply
   expect(model.thread.messages.at(-1)!.attachments?.map((a) => a.name)).toEqual(['footer-375.png']);
 });
 
+test.skipIf(!hasDom)('a file still uploading is something to send from the card: card and box are empty in the press, and the reply leaves with the file', async () => {
+  let release!: () => void;
+  uploadsHeld = new Promise((done) => (release = done));
+  try {
+    await renderFull('shot.png');
+    await click(radio('reply'));
+    choose(clip()!, [image('footer-375.png')]);
+    await until(() => tiles(cardFiles()).length === 1, 'the chosen file in the card');
+    await click(card()!.querySelector<HTMLButtonElement>('[data-fcomp-send]')!);
+    expect(tiles(cardFiles())).toHaveLength(0);
+    // The thread's box behind is off the screen while its Send is out.
+    expect(threadBox()?.closest('[hidden]') == null).toBe(false);
+    expect(posted.filter((p) => p.path.endsWith('/reply'))).toHaveLength(0);
+    release();
+    await until(() => card()?.querySelector('[data-fcomp-sent]') != null, 'the Sent line');
+    const replies = posted.filter((p) => p.path.endsWith('/reply'));
+    expect(replies.map((r) => (r.body.uploads as string[]).length)).toEqual([1]);
+  } finally {
+    release();
+    uploadsHeld = null;
+  }
+});
+
 test.skipIf(!hasDom)('a paste and a drop on the card attach to the reply as on the reply box; a file in the box shows in the card; × takes it from both; files alone make the pill a draft', async () => {
   await renderFull('page.html');
-  // HTML is Reply only: the paperclip shows at once.
+  // The paperclip is the Reply tab's.
+  await click(radio('reply'));
   expect(clip()).not.toBeNull();
   // A screenshot pasted into the card's field attaches (the browser's own paste prevented: no text in it).
   expect(pasteFiles(replyField()!, [image('pasted.png')])).toBe(true);
@@ -551,7 +615,7 @@ test.skipIf(!hasDom)('a paste and a drop on the card attach to the reply as on t
   await click(tiles(cardFiles())[0]!.querySelector<HTMLButtonElement>('button')!);
   expect(tiles(cardFiles())).toHaveLength(1);
   expect(tiles(threadFiles())).toHaveLength(1);
-  expect(document.activeElement).toBe(replyField());
+  expectFocusOn(replyField(), "the card's reply field");
 
   // Files and no words: gathered, the corner control still says a reply waits.
   await click(card()!.querySelector<HTMLButtonElement>('[data-fcomp-minimize]')!);
@@ -560,6 +624,7 @@ test.skipIf(!hasDom)('a paste and a drop on the card attach to the reply as on t
 
 test.skipIf(!hasDom)('a long text paste in the card is a pasted-text tile in both places; Undo in the card puts it back in the card’s words, caret after it', async () => {
   await renderFull('page.html');
+  await click(radio('reply'));
   const before = 'Here is the log.';
   const after = ' It fails on the third retry.';
   const log = 'worker-3 retry 2 status=failed\n'.repeat(1200);
@@ -583,7 +648,7 @@ test.skipIf(!hasDom)('a long text paste in the card is a pasted-text tile in bot
   await until(() => replyField()!.value.includes(log), 'the words back');
   expect(replyField()!.value).toBe(`${before}${log}${after}`);
   expect(replyField()!.selectionStart).toBe(before.length + log.length);
-  expect(document.activeElement).toBe(replyField());
+  expectFocusOn(replyField(), "the card's reply field");
   expect(card()!.querySelectorAll('[data-pasted-text]')).toHaveLength(0);
   expect(threadFiles()?.querySelectorAll('[data-pasted-text]').length ?? 0).toBe(0);
   // The thread's box holds the same words: it is one reply.
@@ -591,8 +656,9 @@ test.skipIf(!hasDom)('a long text paste in the card is a pasted-text tile in bot
 });
 
 for (const away of ['the Reply tab', 'gathered into the corner'] as const) {
-  test.skipIf(!hasDom)(`an image comment not saved yet is kept on ${away}: → asks first, and Keep writing brings the Comment tab back with focus in its words`, async () => {
+  test.skipIf(!hasDom)(`an image comment not saved yet is kept on ${away}: → steps at once, and back on the image its words are in the Comment row again`, async () => {
     await renderFull('shot.png');
+    const shot = world.openIn.ids['shot.png'];
     type(commentField()!, 'Too much padding.');
     if (away === 'the Reply tab') await click(radio('reply'));
     else await click(card()!.querySelector<HTMLButtonElement>('[data-fcomp-minimize]')!);
@@ -601,24 +667,16 @@ for (const away of ['the Reply tab', 'gathered into the corner'] as const) {
     expect(commentField()!.value).toBe('Too much padding.');
     await act(async () => (document.activeElement as HTMLElement | null)?.blur());
     await stepNext();
-    await until(() => stepGuard() !== null, 'the "not saved yet" question');
-    // The step waited: still on the image.
-    expect(host!.querySelector(`[data-attachment-pane="${world.openIn.ids['shot.png']}"]`)).not.toBeNull();
-    await click(stepGuard()!.querySelector<HTMLButtonElement>('[data-guard-keep]')!);
-    await until(() => document.activeElement === commentField(), 'focus in the comment');
-    expect(card()).not.toBeNull();
-    expect(radio('comment').getAttribute('aria-checked')).toBe('true');
-    expect(commentField()!.closest('[hidden]')).toBeNull();
+    // Nothing asks: the step goes on the first press, and nothing is posted.
+    await until(() => host!.querySelector(`[data-attachment-pane="${shot}"]`) === null, 'the next file');
+    expect(stepGuard()).toBeNull();
+    expect(posted.some((p) => p.path.endsWith('/api/inbox/annotations'))).toBe(false);
+    // Back on the image: the words wait in its row.
+    await act(async () => {
+      (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', code: 'ArrowLeft', bubbles: true, cancelable: true }));
+    });
+    await until(() => host!.querySelector(`[data-attachment-pane="${shot}"]`) !== null && commentField() !== null, 'the image again');
     expect(commentField()!.value).toBe('Too much padding.');
-    if (away === 'gathered into the corner') {
-      // Keep writing brought the tools back, so the ⌄ that gathered them is forgotten: » and the corner control put
-      // focus back on », not in a field (on a phone that would raise the keyboard).
-      expect(toolsState()).toBe('pinned');
-      const hide = host!.querySelector<HTMLButtonElement>('[data-full-view-hide]')!;
-      await click(hide);
-      await click(corner()!);
-      expect(document.activeElement).toBe(hide);
-    }
   });
 }
 

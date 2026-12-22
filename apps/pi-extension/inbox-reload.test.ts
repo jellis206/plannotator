@@ -34,6 +34,8 @@ import { startInboxServer, type InboxServer } from "../../packages/server/inbox.
 import { createInboxWorld, destroyInboxWorld, waitFor, worldEnv, type InboxWorld } from "../../tests/helpers/inbox-world.ts";
 import { lastMessage, startScriptedModel, type ScriptedModel } from "../../tests/helpers/scripted-model.ts";
 import { builtInboxHtml, shootAgents } from "../../tests/helpers/reload-proof-shots.ts";
+import { realProcessTimeout } from "../../tests/helpers/real-process-timeout.ts";
+realProcessTimeout();
 
 const proofOn = process.env.PLANNOTATOR_RELOAD_PROOF === "1" && !!process.env.PI_EXTENSION_TARBALL && process.platform !== "win32";
 const tarball = process.env.PI_EXTENSION_TARBALL ?? "";
@@ -287,6 +289,8 @@ async function prove(c: HostCase): Promise<void> {
 		npm_config_cache: join(w.root, "npm-cache"),
 		BUN_INSTALL_CACHE_DIR: join(w.root, "bun-cache"),
 		PLANNOTATOR_GLIMPSE: "0",
+		// This proof is the person typing the reload; Pi's own reload (auto-reload.ts) would get there first.
+		PLANNOTATOR_AUTO_RELOAD: "0",
 		TERM: "xterm-256color",
 	};
 	const { command, install, update } = c.setup(w, env, m);

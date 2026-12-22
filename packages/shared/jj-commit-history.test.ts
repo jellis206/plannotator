@@ -18,6 +18,9 @@ import type { ReviewJjRuntime } from "./jj-core";
 import { createGitProvider, createJjProvider, createVcsApi } from "./vcs-core";
 import { getJjCommitDiffInfo, listJjCommitHistory, resolveJjCommitRailBase } from "./commit-history";
 import { canonicalizeJjCommitDiffType } from "./jj-core";
+import { useScratchJjConfig } from "../../tests/helpers/jj-scratch-config";
+
+const jjConfig = useScratchJjConfig();
 
 function hasJj(): boolean {
   try {
@@ -29,7 +32,7 @@ function hasJj(): boolean {
 
 const jjRuntime: ReviewJjRuntime = {
   async runJj(args, options): Promise<GitCommandResult> {
-    const result = Bun.spawnSync(["jj", ...args], { cwd: options?.cwd, stdout: "pipe", stderr: "pipe" });
+    const result = Bun.spawnSync(["jj", ...args], { cwd: options?.cwd, env: jjConfig.env(), stdout: "pipe", stderr: "pipe" });
     return { stdout: result.stdout.toString(), stderr: result.stderr.toString(), exitCode: result.exitCode };
   },
 };
@@ -48,7 +51,7 @@ const vcs = createVcsApi([createJjProvider(jjRuntime, unusedGitRuntime), createG
 let workspace = "";
 
 function jj(args: string[]): string {
-  const result = Bun.spawnSync(["jj", ...args], { cwd: workspace, stdout: "pipe", stderr: "pipe" });
+  const result = Bun.spawnSync(["jj", ...args], { cwd: workspace, env: jjConfig.env(), stdout: "pipe", stderr: "pipe" });
   if (result.exitCode !== 0) throw new Error(result.stderr.toString() || `jj ${args.join(" ")} failed`);
   return result.stdout.toString().trim();
 }
@@ -226,6 +229,50 @@ describe("jj Commits rail against a real repository", () => {
 
     const fingerprint = await vcs.getVcsDiffFingerprint(`jj-commit:${ids.two}`, "main", workspace);
     expect(fingerprint).toBe(`jj:jj-commit:${ids.two}:visible`);
+  });
+
+  testIfJj("jj-commits diffs a run of the rail as one diff, from the oldest's FIRST parent", async () => {
+    const ids = initWorkspace();
+    const range = `jj-commits:${ids.one}..${ids.merge}`;
+    expect(vcs.vcsOwnsDiffType("jj", range)).toBe(true);
+    expect(vcs.vcsOwnsDiffType("git", range)).toBe(false);
+
+    // one, two and merge on the rail; the merge brings in `side`.
+    const result = await vcs.runVcsDiff(range, "main", workspace);
+    expect(result.error).toBeUndefined();
+    expect(result.label).toMatch(/^3 commits: [k-z]{8}\.\.[k-z]{8}$/);
+    expect(result.patch).toContain("side.txt");
+    expect(result.patch).toContain("+one, revised");
+    expect(result.patch).not.toContain("base.txt");
+    const contents = await vcs.getVcsFileContentsForDiff(range, "main", "one.txt", undefined, workspace);
+    expect(contents).toEqual({ oldContent: null, newContent: "one, revised\n" });
+
+    // From the first revision: the virtual root's empty tree, no old side.
+    const fromRoot = await vcs.runVcsDiff(`jj-commits:${ids.base}..${ids.one}`, "main", workspace);
+    expect(fromRoot.patch).toContain("base.txt");
+    expect(fromRoot.label).toMatch(/^2 commits: /);
+
+    // One revision as a range is that revision's own diff.
+    const single = await vcs.runVcsDiff(`jj-commit:${ids.two}`, "main", workspace);
+    expect((await vcs.runVcsDiff(`jj-commits:${ids.two}..${ids.two}`, "main", workspace)).patch).toBe(single.patch);
+
+    // `side` is an ancestor of the merge but not on the rail: not a run of it.
+    const offRail = await vcs.runVcsDiff(`jj-commits:${ids.side}..${ids.merge}`, "main", workspace);
+    expect(offRail.patch).toBe("");
+    expect(offRail.error).toBeTruthy();
+
+    expect(await vcs.getVcsDiffFingerprint(range, "main", workspace))
+      .toBe(`jj:jj-commits:${ids.one}..${ids.merge}:visible:visible`);
+  });
+
+  testIfJj("a range ending at an edited working copy refreshes onto the new @", async () => {
+    const ids = initWorkspace();
+    writeFileSync(join(workspace, "wip.txt"), "first\n");
+    const opened = `jj-commits:${ids.two}..${idOf("@")}`;
+    writeFileSync(join(workspace, "wip.txt"), "second\n");
+    const refreshed = await canonicalizeJjCommitDiffType(jjRuntime, opened, workspace);
+    expect(refreshed).toBe(`jj-commits:${ids.two}..${idOf("@")}`);
+    expect((await vcs.runVcsDiff(refreshed, "main", workspace)).patch).toContain("+second");
   });
 });
 

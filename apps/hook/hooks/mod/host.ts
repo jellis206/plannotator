@@ -6,6 +6,8 @@
  * also what `claude plugin validate` needs to follow `$`.
  */
 
+import type { EngineSubagent } from './subagents'
+
 export interface ProcessResult {
   exitCode: number
   stdout: string
@@ -37,6 +39,30 @@ export interface TimerHandle {
   cancel: () => void
 }
 
+/**
+ * `$.prompt.submit` did not take the prompt: the engine RESOLVES `{ drop:
+ * <reason> }` instead of rejecting, whatever the reason, while it holds
+ * plugins' input until someone types: after the person stops the session
+ * (Esc, a remote interrupt: "the session was stopped and nobody has sent
+ * input since"), and seen after an idle compaction. No turn starts and
+ * nothing entered the conversation, so the caller may try again later.
+ */
+export class PromptDropped extends Error {
+  constructor(readonly reason: string) {
+    super(reason)
+    this.name = 'PromptDropped'
+  }
+}
+
+/** `$.prompt.submit`'s answer read: any `drop` rejects with `PromptDropped`; anything else is a prompt that went in. */
+export async function submitOrThrow(submit: () => Promise<unknown>): Promise<void> {
+  const result = (await submit()) as { drop?: unknown } | null | undefined
+  // Any `drop` the engine set (not undefined, null or false) is a refusal; only a string reason is kept as words.
+  if (result && typeof result === 'object' && 'drop' in result && result.drop !== undefined && result.drop !== null && result.drop !== false) {
+    throw new PromptDropped(typeof result.drop === 'string' ? result.drop : '')
+  }
+}
+
 export interface Host {
   now(): Promise<number>
   /**
@@ -56,11 +82,18 @@ export interface Host {
   readFile(path: string): Promise<string>
   writeFile(path: string, text: string): Promise<void>
   exists(path: string): Promise<boolean>
+  /** The physical path of the folder at `path` (`folderRealPath`), or null when no folder is there. Rejects when the engine would not look. */
+  folderRealPath(path: string): Promise<string | null>
   /** Size in bytes, or null when the path is not a regular file. */
   fileSize(path: string): Promise<number | null>
   storeGet(key: string): Promise<unknown>
   storeSet(key: string, value: unknown): Promise<void>
-  /** `$.prompt.submit`: runs once the session is idle, read under the plugin's name. */
+  /**
+   * `$.prompt.submit`: runs once the session is idle, read under the plugin's
+   * name. Resolves once the turn was taken. Rejects with `PromptDropped` when
+   * the engine refused the prompt (no turn started: try again after the
+   * person's next input), and with any other error when it failed.
+   */
   submit(text: string): Promise<void>
   /**
    * `$.session.append` of a user-role row (the model reads it; the person
@@ -78,6 +111,12 @@ export interface Host {
    * is never advertised.
    */
   sessionAppendAvailable?(): Promise<boolean>
+  /** `$.agent.list()`: this session's subagents. Rejects, or absent, on an engine without it. */
+  listSubagents?(): Promise<readonly EngineSubagent[]>
+  /** Write to one subagent: read at its next step; a finished or cut-off one goes on with its memory. Rejects when it could not. */
+  tellSubagent?(id: string, text: string): Promise<void>
+  /** Stop one that is at work. Rejects when it could not. */
+  stopSubagent?(id: string): Promise<void>
   /**
    * The plugin this process loaded: its plugin.json version, its folder
    * (`$.plugin.root`) and when the module loaded (ms). Read once per process.
@@ -86,6 +125,18 @@ export interface Host {
    * when a read failed); optional for test hosts, which then send nothing.
    */
   loadedPlugin?(): Promise<LoadedPluginInfo | null>
+  /**
+   * The prompt box's text now (`$.prompt.read()`; `''` where no box is drawn).
+   * Optional: without it Plannotator never reloads itself (auto-reload.ts).
+   */
+  readPrompt?(): Promise<string>
+  /**
+   * `$.command.run({ command: 'reload-plugins', args: 'plannotator' })`: queued
+   * by the engine and run once the session is idle; rejects when the engine
+   * refused it before it ran. Called only from a timer, never from a hook a
+   * turn waits on. Optional: without it Plannotator never reloads itself.
+   */
+  runReload?(): Promise<unknown>
   /** Claude Code's own version (`$.session.version()`'s `base`); null when unknown. Optional. */
   engineVersion?(): Promise<string | null>
   /** `$.session.append` of a notice the transcript shows and the model never reads. */

@@ -14,14 +14,14 @@
  * opening the drawer; Hide gathers the tools into one control in the bottom
  * right corner (approval "inbox-fullscreen-gather") and one press, by pointer
  * or keyboard, brings everything back; a pointer resting in a corner reveals
- * nothing; the count opens the comments drawer and the page narrows beside it
- * (remembered across a reload); ⋯ holds Open in and Download; Side by side
+ * nothing; the count opens the comments panel over the page, which keeps its width
+ * (closed again after a reload); ⋯ holds Open in and Download; Side by side
  * puts the file beside the thread and Full screen brings the toolbar back
  * showing; × leaves full screen as Escape's last step does (HTML, markdown and
  * the image), its tooltip showing Esc; Escape climbs one rung per press (a draft, typed words asked about, the drawer, Annotate, the
  * page's own Escape left to the page) and only then leaves full screen;
  * ⌘⇧X from the window and the page gathers and brings back; `]` keeps full
- * screen with the chip; N/M opens the peek; a changed file keeps its chip and
+ * screen with the chip; N/M opens the peek; a saved copy keeps its chip and
  * dots the corner control; on an iPhone the toolbar sits bottom right with
  * 44 px targets and gathers into a 44 px corner control.
  *
@@ -32,7 +32,8 @@
  * and phone-{showing,gathered,comments}-{light,dark}, among others.
  */
 
-import { devices, expect, test, webkit, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { chooseSideBySide } from './file-toolbar';
+import { devices, expect, test, webkit, type Browser, type BrowserContext, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -234,16 +235,17 @@ test('an HTML file opens full screen: the page fills the window, one toolbar is 
   // The page fills the window.
   const box = await pane().locator('iframe').first().boundingBox();
   expect(box).toEqual({ x: 0, y: 0, width: 1280, height: 800 });
-  // The toolbar: top right, showing; pen (armed), the count, the position, ⋯, Side by side, » Hide tools.
+  // The toolbar: top right, showing; pen (off: the page opens in Interact), the count, the position, ⋯, Side by side, » Hide tools.
   await expect(bar()).toHaveAttribute('role', 'toolbar');
   await expect(dock()).toHaveAttribute('data-bar', 'pinned');
   const barBox = (await bar().boundingBox())!;
   expect(barBox.x + barBox.width).toBeGreaterThan(1250);
   expect(barBox.y).toBeLessThan(20);
-  await expect(bar().locator('[data-full-view-pen]')).toHaveAttribute('aria-pressed', 'true');
+  await expect(bar().locator('[data-full-view-pen]')).toHaveAttribute('aria-pressed', 'false');
   await expect(count()).toHaveAccessibleName('Comments, 0');
   await expect(bar().locator('[data-full-view-position]')).toHaveText('1/3');
-  await expect(bar().getByRole('button', { name: 'Side by side' })).toBeVisible();
+  await expect(bar().locator('[data-full-view-more]')).toBeVisible();
+  await expect(bar().getByRole('button', { name: 'Side by side' })).toHaveCount(0);
   await expect(hide()).toHaveAccessibleName('Hide tools');
   // × sits just before », which keeps the corner. Opened from the thread alone, it goes back to the thread (fullScreenOrigin.ts).
   await expect(bar().locator('button').nth(-2)).toHaveAccessibleName('Back to the thread');
@@ -253,12 +255,14 @@ test('an HTML file opens full screen: the page fills the window, one toolbar is 
   expect((await world.context.cookies(world.url)).find((c) => c.name === 'plannotator-html-chrome')).toBeUndefined();
 });
 
-test('annotating works as before: a pin opens the composer, Save adds a marker; the drawer does not open, the count goes up', async () => {
+test('annotating works as before: a pin opens the composer, Comment adds a marker; the drawer does not open, the count goes up', async () => {
   const page = world.page;
+  await bar().locator('[data-full-view-pen]').click();
+  await expect(bar().locator('[data-full-view-pen]')).toHaveAttribute('aria-pressed', 'true');
   await frame().locator('#flagged').click();
   await composer().fill('"Repeats" reads like duplicate charges to a claims team. Say "repeated tool calls".');
   await shot(page, 'html-annotating', ['dark']);
-  await page.getByRole('button', { name: 'Save' }).click();
+  await page.locator('[data-comment-popover]').getByRole('button', { name: 'Comment', exact: true }).click();
   await expect(count()).toHaveAccessibleName('Comments, 1');
   await expect(pane()).not.toHaveClass(/ib-drawer/);
   await expect(pane()).toHaveAttribute('data-full-view', '');
@@ -291,6 +295,8 @@ test('Hide gathers the tools into one control in the bottom right corner; one pr
   await expect(hide()).toBeFocused();
   await expect(page.locator('[data-step-live]')).toHaveText('Tools shown.');
   // The pointer reveals nothing: not where the toolbar was, not on the corner control.
+  // » is pressed once the toolbar has flown back from the corner (inbox.css --ib-gather-back): a press mid-flight can miss it.
+  await expect.poll(() => bar().evaluate((el) => el.getAnimations().length)).toBe(0);
   await hide().click();
   await expect(dock()).toHaveAttribute('data-bar', 'tucked');
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
@@ -309,27 +315,26 @@ test('Hide gathers the tools into one control in the bottom right corner; one pr
   await expect(dock()).toHaveAttribute('data-bar', 'pinned');
 });
 
-test('the count opens the comments drawer: the page narrows beside it, its foot rides the next Send; Escape closes it; it is remembered', async () => {
+test('the count opens the comments panel over the page: the page keeps its width, its foot rides the next Send; Escape closes it; it is not remembered', async () => {
   const page = world.page;
   await count().click();
   await expect(pane()).toHaveClass(/ib-drawer/);
-  // Not covered: the page narrows by the drawer's width.
+  // It floats: the page keeps the whole window, the panel sits under the toolbar at the right.
   const frameBox = (await pane().locator('iframe').first().boundingBox())!;
-  const drawer = (await pane().locator('.ib-apanel').boundingBox())!;
-  expect(frameBox.width).toBe(1280 - 320);
-  expect(drawer.x).toBe(960);
-  // The toolbar sits left of it.
+  expect(frameBox.width).toBe(1280);
   const barBox = (await bar().boundingBox())!;
-  expect(barBox.x + barBox.width).toBeLessThanOrEqual(drawer.x);
+  await expect.poll(async () => (await pane().locator('.ib-apanel').boundingBox())!.y).toBeGreaterThanOrEqual(barBox.y + barBox.height);
   const foot = pane().locator('[data-full-view-foot]');
   await expect(foot).toContainText('1 annotation rides your next Send to Claude.');
   await expect(foot.getByRole('button', { name: 'Write the reply' })).toBeVisible();
-  // Remembered across a reload.
+  // Closed again when the file closes: a reload opens it closed.
   await page.goto(`${world.url}#thread=${world.threadId}`);
   await page.reload();
   await page.getByRole('button', { name: 'Open turnkey.html' }).click();
-  await expect(pane()).toHaveClass(/ib-drawer/);
   await expect(dock()).toHaveAttribute('data-bar', 'pinned');
+  await expect(pane()).not.toHaveClass(/ib-drawer/);
+  await count().click();
+  await expect(pane()).toHaveClass(/ib-drawer/);
   await count().focus();
   await page.keyboard.press('Escape');
   await expect(pane()).not.toHaveClass(/ib-drawer/);
@@ -344,15 +349,16 @@ test('⋯ holds Open in and Download; Side by side puts the file beside the thre
   await expect(menu).toBeVisible();
   await expect(menu.locator('[data-attachment-download]')).toBeVisible();
   await expect(menu.getByText('Open in')).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Side by side' })).toBeVisible();
   await shot(page, 'html-menu', ['dark']);
   await page.keyboard.press('Escape');
   await expect(menu).toHaveCount(0);
 
   await hide().click();
   await handle().click();
-  await bar().getByRole('button', { name: 'Side by side' }).click();
+  await chooseSideBySide(page);
   await expect(pane()).not.toHaveClass(/ib-full/);
-  await expect(pane().locator('.ib-vhead [data-view-side]')).toBeFocused();
+  await expect(pane().locator('.ib-vhead [data-full-screen-toggle]')).toBeFocused();
   await expect(page.locator('[data-html-tools-toggle]')).toHaveCount(0);
   await shot(page, 'html-beside', ['dark']);
   await pane().locator('.ib-vhead [data-full-screen-toggle]').focus();
@@ -374,15 +380,15 @@ test('× Exit full screen, just before », leaves full screen as Escape\'s last 
     await expect(bar().locator('button').nth(-2)).toHaveAttribute('data-full-view-close', '');
     await expect(close).toHaveAccessibleName('Exit full screen');
     await expect(close).not.toHaveAttribute('title');
-    // Its component tooltip names it and shows the key that does the same: Esc.
+    // Its component tooltip names it and shows both existing keys that leave the file view.
     await close.hover();
     await expect(tooltip()).toContainText('Exit full screen');
-    await expect(tooltip().locator('kbd')).toHaveText('Esc');
+    await expect(tooltip().locator('kbd')).toHaveText(['Esc', 'F']);
     if (name === 'turnkey.html') await shot(page, 'html-exit-tooltip');
     await close.click();
     await expect(pane()).not.toHaveClass(/ib-full/);
     await expect(bar()).toHaveCount(0);
-    await expect(pane().locator('.ib-vhead [data-view-side]')).toBeFocused();
+    await expect(pane().locator('.ib-vhead [data-full-screen-toggle]')).toBeFocused();
     // Not a pick, as with Escape: no view is remembered.
     expect((await world.context.cookies(world.url)).find((c) => c.name === 'plannotator-inbox-file-view')).toBeUndefined();
     // Back to full screen, then on to the next file.
@@ -397,7 +403,7 @@ test('× Exit full screen, just before », leaves full screen as Escape\'s last 
       await expect(tooltip()).toContainText('Exit full screen');
       await page.keyboard.press('Escape');
       await expect(bar()).toHaveCount(0);
-      await expect(pane().locator('.ib-vhead [data-view-side]')).toBeFocused();
+      await expect(pane().locator('.ib-vhead [data-full-screen-toggle]')).toBeFocused();
       await pane().locator('.ib-vhead [data-full-screen-toggle]').click();
       await expect(pane()).toHaveAttribute('data-full-view', '');
       await forgetFileViewChoice(page);
@@ -445,9 +451,10 @@ test('the approved states of an HTML page, in light and dark', async () => {
 });
 
 /**
- * Escape, one rung per press, on an HTML file opened full screen and armed
- * (the toolbar showing, the drawer closed), until full screen ends: an empty
- * draft closes by its own key; typed words are asked about (Discard it);
+ * Escape, one rung per press, on an HTML file opened full screen (in Interact,
+ * the pen then turning Annotate on; the toolbar showing, the drawer closed),
+ * until full screen ends: an empty
+ * draft closes by its own key, and so does one with typed words (nothing asks);
  * the drawer closes before Annotate (from inside the page); Annotate goes to
  * Interact; in Interact the page's own Escape (its menu, its text field) stays
  * the page's; one it does not use leaves full screen, back where it was opened
@@ -456,6 +463,9 @@ test('the approved states of an HTML page, in light and dark', async () => {
 async function climbTheLadder(page: Page, from: 'side' | 'thread' = 'side') {
   const pen = bar(page).locator('[data-full-view-pen]');
   const guard = pane(page).locator('[data-step-guard]');
+  await expect(pen).toHaveAttribute('aria-pressed', 'false');
+  await pen.click();
+  await expect(pen).toHaveAttribute('aria-pressed', 'true');
   // An empty draft: its own Escape closes it; nothing else moves.
   await frame(page).locator('#headline').click();
   await expect(composer(page)).toBeVisible();
@@ -463,18 +473,13 @@ async function climbTheLadder(page: Page, from: 'side' | 'thread' = 'side') {
   await expect(composer(page)).toHaveCount(0);
   await expect(pen).toHaveAttribute('aria-pressed', 'true');
   await expect(pane(page)).toHaveAttribute('data-full-view', '');
-  // Typed words are never lost: the question asks; Discard it closes the draft, full screen stays.
+  // Typed words: Escape in the comment is the comment's own (it closes; no question row), full screen stays.
   await frame(page).locator('#headline').click();
   await expect(composer(page)).toBeVisible();
   await page.waitForTimeout(200);
   await composer(page).fill('Shorter headline?');
   await expect(composer(page)).toHaveValue('Shorter headline?');
   await composer(page).press('Escape');
-  await expect(guard).toBeVisible();
-  await expect(guard.locator('[data-guard-save]')).toHaveText('Save it');
-  await expect(guard.locator('[data-guard-save]')).toBeFocused();
-  await expect(composer(page)).toHaveValue('Shorter headline?');
-  await guard.locator('[data-guard-discard]').click();
   await expect(composer(page)).toHaveCount(0);
   await expect(guard).toHaveCount(0);
   await expect(pane(page)).toHaveAttribute('data-full-view', '');
@@ -510,7 +515,7 @@ async function climbTheLadder(page: Page, from: 'side' | 'thread' = 'side') {
   await page.keyboard.press('Escape');
   if (from === 'side') {
     await expect(pane(page)).not.toHaveAttribute('data-full-view', '');
-    await expect(pane(page).locator('.ib-vhead [data-view-side]')).toBeFocused();
+    await expect(pane(page).locator('.ib-vhead [data-full-screen-toggle]')).toBeFocused();
     await expect(page.locator('[data-step-live]')).toHaveText('Side by side: the file is beside the thread.');
   } else {
     await expect(pane(page)).toHaveCount(0);
@@ -599,7 +604,7 @@ test('N/M opens the file peek under the toolbar; a pick goes there and full scre
   expect(world.errors).toEqual([]);
 });
 
-test('a file that changed since it was sent: the chip at the top left stays when the tools gather, the corner control carries an amber dot, ⋯ opens the version it sent', async () => {
+test('only the saved copy opened through ⋯ keeps a notice when the tools gather', async () => {
   const page = world.page;
   writeFileSync(join(world.project, 'docs', 'rollout.md'), PLAN.replace('Ship the step log', 'Hold the step log'));
   await page.goto(`${world.url}#thread=${world.threadId}`);
@@ -610,9 +615,14 @@ test('a file that changed since it was sent: the chip at the top left stays when
   await page.keyboard.press(']');
   await expect(pane()).toHaveAttribute('data-attachment-pane', world.ids['rollout.md']!);
   const changed = pane().locator('[data-full-view-changed]');
-  await expect(changed.locator('.ib-fvver-t')).toHaveText('Changed since sent');
+  await expect(changed).toHaveCount(0);
   await expect(pane().locator('.ib-docscroll')).toContainText('Hold the step log');
   await page.waitForTimeout(1800);
+  await bar().locator('[data-full-view-more]').click();
+  await page.locator('[data-full-view-version]').click();
+  await expect(changed.locator('.ib-fvver-t')).toHaveText('Showing the sent version');
+  await expect(pane().locator('.ib-docscroll')).toContainText('Ship the step log');
+  await expect(pane()).toHaveAttribute('data-full-view', '');
   await hide().click();
   await pointerAway();
   await expect(changed).toBeVisible();
@@ -620,11 +630,6 @@ test('a file that changed since it was sent: the chip at the top left stays when
   await expect(handle()).toHaveAccessibleName('Show tools, file changed since sent');
   await shot(page, 'markdown-changed-gathered', ['dark']);
   await handle().click();
-  await bar().locator('[data-full-view-more]').click();
-  await page.locator('[data-full-view-version]').click();
-  await expect(changed.locator('.ib-fvver-t')).toHaveText('Showing the sent version');
-  await expect(pane().locator('.ib-docscroll')).toContainText('Ship the step log');
-  await expect(pane()).toHaveAttribute('data-full-view', '');
 });
 
 test('on an iPhone (WebKit): the same mode, the toolbar bottom right with 44 px targets; » and ⌄ gather into a 44 px corner control; the count opens the sheet with the position; ‹ goes back', async () => {

@@ -7,7 +7,7 @@
 
 import { inboxAttachmentKindLabel, type InboxAttachmentState, type InboxMessageWire } from '@plannotator/core/inbox-types';
 import { threadArtifacts, type Artifact } from './artifacts';
-import { hasCommandModifier, inOverlay, isComposingKey, isEditableTarget, isRepeatKey, singleKeysLive } from './shortcuts/guards';
+import { ANNOTATOR_STAGE, hasCommandModifier, inOverlay, isComposingKey, isEditableTarget, isRepeatKey, singleKeysLive } from './shortcuts/guards';
 
 /** One file in the thread's sequence, with the message it came in. */
 export interface AttachmentStep {
@@ -44,7 +44,8 @@ export function stepsOf(artifacts: readonly Artifact[]): AttachmentStep[] {
   const steps: AttachmentStep[] = [];
   for (const artifact of artifacts) {
     if (artifact.type !== 'file') continue;
-    steps.push({ attachment: artifact.attachment, sender: artifact.sender, sentAt: artifact.sentAt, messageId: artifact.messageId, inline: artifact.inline, ...(artifact.alsoIds.length > 0 ? { alsoIds: artifact.alsoIds } : {}) });
+    const alsoIds = artifact.previousEditions ? [...artifact.alsoIds, ...artifact.previousEditions] : artifact.alsoIds;
+    steps.push({ attachment: artifact.attachment, sender: artifact.sender, sentAt: artifact.sentAt, messageId: artifact.messageId, inline: artifact.inline, ...(alsoIds.length > 0 ? { alsoIds } : {}) });
   }
   return steps;
 }
@@ -77,9 +78,13 @@ export function stepAnnouncement(steps: readonly AttachmentStep[], index: number
 /** Where focus is a place to type: the shared rule (shortcuts/guards.ts), kept here for the files that import it from stepping. */
 export { isEditableTarget };
 
-/** Elements that use the arrow keys themselves (the diagram canvas pans, a focused video seeks, menus move). */
+/**
+ * Elements that use the arrow keys themselves (the diagram canvas pans, a focused video seeks, menus move). A native
+ * radio moves its set with the arrows wherever it sits (a question card whose Why sits among its choices has a plain
+ * group, not a radiogroup).
+ */
 const ARROW_OWNERS =
-  '[data-claims-arrows="true"], [data-diagram-canvas], [role="menu"], [role="menubar"], [role="listbox"], [role="tablist"], [role="radiogroup"], [role="slider"], [role="tree"], [role="grid"]';
+  '[data-claims-arrows="true"], [data-diagram-canvas], [role="menu"], [role="menubar"], [role="listbox"], [role="tablist"], [role="radiogroup"], [role="slider"], [role="tree"], [role="grid"], input[type="radio"]';
 
 /** Whether the key's path (through shadow roots) passes an element that scrolls horizontally. */
 function scrollsSideways(event: KeyboardEvent): boolean {
@@ -98,7 +103,7 @@ export interface StepKeyContext {
   full: boolean;
   /** The pane's own element: beside the thread, keys step only from inside it. */
   pane: HTMLElement | null;
-  /** The question row or the list is open: they own the keys. */
+  /** A menu or the list is open: they own the keys. */
   blocked: boolean;
 }
 
@@ -106,7 +111,7 @@ export interface StepKeyContext {
  * Whether a keydown steps, and which way: 1 next, -1 previous, null not a
  * step. `]` `[` always, except while typing, with ⌘ / Ctrl / Alt (⌘[ ⌘] are
  * the browser's Back and Forward), on auto-repeat, during an IME
- * composition, or when the question row or the list is open. `→` `←` the
+ * composition, or when a menu or the list is open. `→` `←` the
  * same, and also not with Shift, not where the focused element uses arrows
  * or sits in a block that scrolls sideways, not while a text selection
  * exists, and not when a handler already used the
@@ -126,7 +131,7 @@ export function stepKeyIntent(event: KeyboardEvent, context: StepKeyContext): 1 
   if (isEditableTarget(target)) return null;
   // A dialog or popover over the window (the image annotator, a composer) keeps its keys.
   if (inOverlay(target)) return null;
-  if (typeof document !== 'undefined' && document.querySelector('[data-pn-image-annotator-stage]')) return null;
+  if (typeof document !== 'undefined' && document.querySelector(ANNOTATOR_STAGE)) return null;
   if (!context.full) {
     const pane = context.pane;
     const inside = !!pane && !!target && (pane === target || pane.contains(target));

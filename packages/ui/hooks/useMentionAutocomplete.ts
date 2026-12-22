@@ -10,6 +10,8 @@ import {
   type MentionTrigger,
 } from '../utils/mentions';
 import { mentionAnchorOf, type MentionAnchor } from '../components/MentionPicker';
+import { replaceUndoably } from '../utils/undoableEdit';
+import { isImeCompositionKey } from '../utils/commentSubmitKey';
 
 export interface MentionMenuState {
   items: readonly MentionPerson[];
@@ -30,6 +32,11 @@ export interface UseMentionAutocompleteResult {
   onKeyDown: (e: React.KeyboardEvent<HTMLTextAreaElement>) => boolean;
   /** Call from the textarea's onSelect and onChange (every caret move + input). */
   onSelect: () => void;
+  /**
+   * Call from the textarea's onChange with the input's `inputType`, in place of `onSelect` there. It reads the caret
+   * as `onSelect` does; with `quietOnDelete` it also keeps the list from opening on a deletion.
+   */
+  onEdit: (inputType?: string) => void;
   /** Insert the given menu item at the active trigger. */
   select: (index: number) => void;
   /** The ids whose readable token still survives in the text. */
@@ -71,8 +78,18 @@ export function useMentionAutocomplete(options: {
   setText: (text: string) => void;
   textareaRef: React.RefObject<HTMLTextAreaElement | null>;
   source?: MentionSource;
+  /**
+   * The list opens when the person types, never because they deleted (opt-in; the Inbox's composers): holding
+   * Backspace back into an `@name` already in the words keeps it shut. A list for the name being typed stays with it
+   * through a Backspace, as before. Needs `onEdit` from the onChange. Absent: as before.
+   */
+  quietOnDelete?: boolean;
+  /** The words are out of the field while they are sent, and may come back: the tags wait with them, unreported. */
+  wordsAway?: boolean;
+  /** Once a letter is typed the first row is active (opt-in; a box whose Enter sends), so Enter tags it. A bare `@` has none. */
+  firstActive?: boolean;
 }): UseMentionAutocompleteResult {
-  const { text, setText, textareaRef, source } = options;
+  const { text, setText, textareaRef, source, quietOnDelete = false, wordsAway = false, firstActive = false } = options;
   const enabled = !!source;
   const [caret, setCaret] = useState<number | null>(null);
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
@@ -81,15 +98,27 @@ export function useMentionAutocomplete(options: {
   // Escape dismisses the menu for the trigger it was open on; the same trigger
   // does not reopen until the caret leaves it.
   const [dismissedStart, setDismissedStart] = useState<number | null>(null);
+  // With `quietOnDelete`: the trigger a deletion brought the caret to, shut until the person types at it, and the
+  // one they last typed at (its list goes with them through a typo's Backspace, even when the typo had shut it).
+  const [quietStart, setQuietStart] = useState<number | null>(null);
+  const typedStart = useRef<number | null>(null);
 
   const trigger: MentionTrigger | null = useMemo(() => {
     if (!enabled || caret === null) return null;
-    return mentionTrigger(text, caret);
-  }, [enabled, text, caret]);
+    return mentionTrigger(text, caret, source?.names ?? false);
+  }, [enabled, text, caret, source?.names]);
 
   // A token the author deleted stops being a tag, so the body and the
   // reported ids never disagree about who was named.
-  const survivors = useMemo(() => survivingMentions(text, tagged), [text, tagged]);
+  const restoreKey = source?.restoreIds?.join('\n') ?? '';
+  useEffect(() => {
+    if (!restoreKey) return;
+    const ids = new Set(restoreKey.split('\n'));
+    const back = (source?.people ?? []).filter((person) => ids.has(person.id));
+    if (back.length > 0) setTagged((prev) => [...prev, ...back.filter((person) => !prev.some((p) => p.id === person.id))]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [restoreKey, source?.people]);
+  const survivors = useMemo(() => (wordsAway ? tagged : survivingMentions(text, tagged)), [text, tagged, wordsAway]);
   useEffect(() => {
     if (survivors.length !== tagged.length) setTagged(survivors);
   }, [survivors, tagged]);
@@ -114,16 +143,19 @@ export function useMentionAutocomplete(options: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mentionsKey, onMentionsChange]);
 
-  const items = useMemo(
-    () => (source && trigger ? mentionMatches(source.people, trigger, taggedIds, source.kinds, source.matchDetail ?? true) : []),
-    [source, trigger, taggedIds],
-  );
+  const items = useMemo(() => {
+    if (!source || !trigger) return [];
+    const found = mentionMatches(source.people, trigger, taggedIds, source.kinds, source.matchDetail ?? true, source.names ?? false);
+    const extra = source.offer?.(trigger.query, found);
+    return extra ? [...found, extra] : found;
+  }, [source, trigger, taggedIds]);
 
   const emptyNotice = source?.emptyNotice ?? null;
   const heading = source?.heading ?? null;
   const open =
     trigger !== null
     && trigger.from !== dismissedStart
+    && trigger.from !== quietStart
     && (items.length > 0 || !!emptyNotice);
 
   // A new trigger start clears the dismissal memory.
@@ -133,6 +165,7 @@ export function useMentionAutocomplete(options: {
     if (triggerStart !== lastTriggerStart.current) {
       lastTriggerStart.current = triggerStart;
       setDismissedStart(null);
+      setQuietStart((quiet) => (quiet === triggerStart ? quiet : null));
     }
   }, [triggerStart]);
 
@@ -161,13 +194,34 @@ export function useMentionAutocomplete(options: {
   }, [open, textareaRef, triggerStart, triggerQuery]);
 
   const boundedActive =
-    activeIndex !== null && activeIndex >= 0 && activeIndex < items.length ? activeIndex : null;
+    activeIndex !== null && activeIndex >= 0 && activeIndex < items.length
+      ? activeIndex
+      : firstActive && trigger && trigger.query.length > 0 && items.length > 0 ? 0 : null;
 
   const readCaret = useCallback(() => {
     if (!enabled) return;
     const el = textareaRef.current;
     setCaret(el ? el.selectionStart : null);
   }, [enabled, textareaRef]);
+
+  const onEdit = useCallback(
+    (inputType?: string) => {
+      readCaret();
+      if (!enabled || !quietOnDelete) return;
+      const el = textareaRef.current;
+      const next = el ? (mentionTrigger(el.value, el.selectionStart, source?.names ?? false)?.from ?? null) : null;
+      if (!inputType?.startsWith('delete')) {
+        typedStart.current = next;
+        setQuietStart(null);
+        return;
+      }
+      // The name being typed, or the list already open for it: it stays. Any other trigger a deletion reaches: shut.
+      const typing = next !== null && (next === typedStart.current || (open && next === trigger?.from));
+      if (!typing) typedStart.current = null;
+      setQuietStart(typing ? null : next);
+    },
+    [enabled, open, quietOnDelete, readCaret, textareaRef, trigger, source?.names],
+  );
 
   const select = useCallback(
     (index: number) => {
@@ -182,8 +236,11 @@ export function useMentionAutocomplete(options: {
         setDismissedStart(trigger.from);
         return;
       }
+      // A picked name is no longer the one being typed: a Backspace after the pick reaches it as a deletion.
+      typedStart.current = null;
       const result = applyMentionPick(text, trigger, person);
-      setText(result.text);
+      // The browser's own edit, one ⌘Z step of its own (utils/undoableEdit.ts); else written as before.
+      if (!el || !replaceUndoably(el, trigger.from, trigger.to, result.text.slice(trigger.from, result.caret))) setText(result.text);
       setCaret(result.caret);
       setTagged((prev) => (prev.some((p) => p.id === person.id) ? prev : [...prev, person]));
       setActiveIndex(null);
@@ -192,7 +249,8 @@ export function useMentionAutocomplete(options: {
       // transiently reopening the menu on the just-replaced query.
       setDismissedStart(trigger.from);
       setTimeout(() => {
-        if (!el || !el.isConnected) return;
+        // Words typed since the pick (a fast typist, a busy page): the caret is already where they go.
+        if (!el || !el.isConnected || el.value !== result.text) return;
         el.focus();
         el.setSelectionRange(result.caret, result.caret);
       }, 0);
@@ -205,7 +263,7 @@ export function useMentionAutocomplete(options: {
       if (!open || !trigger) return false;
       // Never consume keys mid-composition: for Pinyin, Telex and friends the
       // composition buffer is ASCII, so Enter can mean "commit this candidate".
-      if (e.nativeEvent.isComposing) return false;
+      if (isImeCompositionKey(e)) return false;
       if (e.metaKey || e.ctrlKey || e.altKey) return false;
       switch (e.key) {
         case 'ArrowDown':
@@ -249,6 +307,7 @@ export function useMentionAutocomplete(options: {
       : null,
     onKeyDown,
     onSelect: readCaret,
+    onEdit,
     select,
     mentionIds,
     mentions,
