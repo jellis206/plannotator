@@ -1017,6 +1017,10 @@ export interface InboxMessage {
    * nothing known holds it, and dropped when it is delivered.
    */
   t3_wait?: InboxT3WaitReason | null;
+  /** T3 Code took it and holds it behind the thread's running turn: its agent does not have it yet. */
+  t3_queued?: true | null;
+  /** Taken out of T3's queue there: never sent again, its agent reads it with the thread. */
+  t3_removed?: true | null;
   /**
    * On a person's reply or message not yet delivered: the person pressed
    * Send now in the Inbox, and when. The session's connection then delivers
@@ -1052,6 +1056,8 @@ export interface InboxMessage {
    * another and the message can't leave its thread. Additive.
    */
   passed_on?: true;
+  /** The person answered from a card, not the thread: the message they had seen last. Their look reaches it, not this reply. Additive. */
+  read_to?: string;
   /**
    * The Inbox's note for a launched session's turn that ended in an error ("<Agent>'s turn ended with an error: …",
    * Claude Code, Codex and Pi): the window notifies for it ("<project>: <agent> couldn't answer"). Written only by
@@ -1462,6 +1468,9 @@ export interface InboxTag {
   wait_started_at?: string | null;
   /** A session that is not woken read the thread with read_thread after the tag (its own read only). */
   read_at?: string | null;
+  /** As the message's own (`InboxMessage`), for this session. */
+  t3_queued?: true | null;
+  t3_removed?: true | null;
   /**
    * "Add instead" (approval "inbox-tag-handoff", A2): the person added this
    * session to the thread. It works alongside the owner and stays a member
@@ -3315,8 +3324,8 @@ export interface InboxPriorityEntry {
 }
 
 /**
- * What the priority route answers, and what its Undo writes back: when the person cleared the thread's ranking
- * (`off_at`) as it was before the write, null meaning never. `at` was the mark's time: null, and read by older ones only.
+ * What the priority route answers, and what its Undo writes back: when the person added the thread to Priority (`at`)
+ * and when they took it out (`off_at`), as they were before the write; null: they did not.
  */
 export interface InboxPriorityBefore {
   at: string | null;
@@ -3351,7 +3360,7 @@ export interface InboxPriorityItem {
   owner?: string;
 }
 
-/** One place in the ranked list. `why` and `urgency` are null only on a marked thread from a computer before 0.29.54. */
+/** One place in the ranked list. `why` and `urgency` are null on a thread only the person added, and on a mark from a computer before 0.29.54. */
 export interface InboxRankedThread {
   thread_id: string;
   name: string;
@@ -3362,6 +3371,8 @@ export interface InboxRankedThread {
   blocks: string[];
   blocked_by: string[];
   by?: InboxLineBy;
+  /** When the person added it. */
+  added?: string;
 }
 
 export interface InboxListSection {
@@ -5008,12 +5019,18 @@ export const INBOX_DRAFT_PASTED_LEAD_MAX = 2;
  * agent's item as the person's own Priority, so it is sent none.
  * `ranking`: its list says the Priority ranking of its threads (`ranking`); a re-rank there keeps
  * what it leaves out, and an agent's `off` leaves another's item.
+ * `priority-add`: it keeps the person's own adds to Priority (`threads/:id/priority` with `priority: true`). One before
+ * it pins the thread, or does nothing.
  * `subagents`: its door answers a linked machine's window a thread's Claude Code subagents (`threads/:id/subagents`),
  * and its stream says `subagents` when a thread's moved (docs/agent-guides/inbox-subagents.md). While its own switch is
  * off the door answers 404 and nothing is said.
  * `subagents-placed`: its door answers that read for every ordinary thread, switch or not, and places each subagent only
  * on evidence (`placed`). A window asks a linked machine for its subagents only with it; an older one is asked nothing.
  * `looks`: its door answers Review's items and takes Looks good on them (server inbox-looks.ts, docs/agent-guides/inbox-review.md).
+ * `comment-was`: a comment's save or removal sent again by itself says which save it was made over (`was`), and is
+ * refused (`annotation_changed`) when the comment changed since. A window compares by itself first for one without it.
+ * `take-back-asks`: asked whether a reply can be taken back from its agent there, it answers by its connections' claims
+ * too, and hands the reply to that agent again when it was not taken back after all (server inbox-far-take-back.ts).
  * `project-writes`: its projects take Rename…, Combine, a picture and Delete from a linked machine's window
  * (`projects/:id/name`, `combine`, `picture`, `delete`), so that window offers them on its projects.
  * `command-by`: it records who made a change by command (`by`: an agent, or `terminal` when that cannot be told) on a
@@ -5023,8 +5040,10 @@ export const INBOX_DRAFT_PASTED_LEAD_MAX = 2;
  * and marks it as that agent's, never the person's. An older one would store it as the person's, so a command refuses it.
  * `pulls-by`: it records a command's Add PR or Remove on a thread (`threads/:id/pulls` with `by`) as that agent's, never
  * the person's. An older one would store it as the person's, so a command refuses it.
+ * `into-turn`: it takes `handed` on `far-delivered`: a reply is in its agent's running turn, not read yet. For an older
+ * one the agent's computer says Delivered at once, or the reply could be taken back there and still be read.
  */
-export const INBOX_LINKED_MARKS = ["star", "priority", "agent-face", "agent-name", "take-back", "tags", "cards", "pulls", "tag-colours", "file-refs", "tidy", "combine", "pulls-looked", "branches", "project-tags", "agent-read", "agent-search", "combine-across", "remove-agent", "artifact-pins", "routines", "capabilities", "capability-note", "ships", "tag-across", "capability-set", "link-through", "linked-reads", "reply-drafts", "decisions", "decided", "answered-in-reply", "canvas", "thread-name", "unread-ends-read", "card-priority", "agent-rename", "cards-move", "plan-decisions", "coordinators", "cloud-move", "run-steps", "rules", "cloud-linked", "side-chat", "artifact-thumbnails", "artifact-previews", "super", "subagents", "subagents-placed", "looks", "looks-seen", "approvals", "project-writes", "command-by", "agent-command", "pulls-by", "send-later", "artifact-marks", "priority-items", "ranking", "card-create", "card-take"] as const;
+export const INBOX_LINKED_MARKS = ["star", "priority", "agent-face", "agent-name", "take-back", "tags", "cards", "pulls", "tag-colours", "file-refs", "tidy", "combine", "pulls-looked", "branches", "project-tags", "agent-read", "agent-search", "combine-across", "remove-agent", "artifact-pins", "routines", "capabilities", "capability-note", "ships", "tag-across", "capability-set", "link-through", "linked-reads", "reply-drafts", "decisions", "decided", "answered-in-reply", "canvas", "thread-name", "unread-ends-read", "card-priority", "agent-rename", "cards-move", "plan-decisions", "coordinators", "cloud-move", "run-steps", "rules", "cloud-linked", "side-chat", "artifact-thumbnails", "artifact-previews", "super", "subagents", "subagents-placed", "looks", "looks-seen", "approvals", "project-writes", "command-by", "agent-command", "pulls-by", "send-later", "artifact-marks", "priority-items", "ranking", "priority-add", "card-create", "card-take", "comment-was", "into-turn", "take-back-asks"] as const;
 export type InboxLinkedMark = (typeof INBOX_LINKED_MARKS)[number];
 /** The mark of an Inbox whose door serves a linked machine's window its reads (`linked-reads` above). */
 export const INBOX_LINKED_READS_MARK: InboxLinkedMark = "linked-reads";
@@ -5038,6 +5057,8 @@ export const INBOX_SIDE_CHAT_MARK: InboxLinkedMark = "side-chat";
 export const INBOX_SUBAGENTS_MARK: InboxLinkedMark = "subagents";
 /** The mark of an Inbox that places a thread's subagents on evidence and answers their read for everyone (`subagents-placed` above). */
 export const INBOX_SUBAGENTS_PLACED_MARK: InboxLinkedMark = "subagents-placed";
+/** The mark of an Inbox that takes "in the running turn, not read yet" from an agent's computer (`into-turn` above). */
+export const INBOX_INTO_TURN_MARK: InboxLinkedMark = "into-turn";
 /** Whether a linked machine's list marks say it takes `mark` (none known: it does not). */
 export const inboxMarksHave = (marks: readonly string[] | null | undefined, mark: InboxLinkedMark): boolean => marks?.includes(mark) === true;
 
@@ -5301,6 +5322,11 @@ export interface InboxAgent {
   context?: number;
   /** Pi: what its model runs on, as its latest poll said (live only). Absent: not said. Additive. */
   runs_on?: InboxRunsOn;
+  /**
+   * It runs in T3 Code, on this agent now, as T3 says (live only): `agent` is its id here (`claude-code`, `codex`, …),
+   * null for one this Inbox has none for. Its model, effort and context are in their own fields. Additive.
+   */
+  in_t3?: { agent: string | null; name: string };
   /** Where it lives (`InboxAgentPlace`): a Rex pane Rex confirmed for this read. Absent when none. Additive. */
   place?: InboxAgentPlace;
   /** What it runs in now (`InboxRunsIn`). Conductor in every list for its badge, other places on linked and coordinator reads. Absent: not known, or not running. Additive. */

@@ -53,6 +53,7 @@ import { acpTurnProcessGone, clearAcpTurn, markAcpTurn, takeAcpTurn, type AcpTur
 import { RESTART_WORDS } from "./inbox-coordinator-stop";
 import { postTurnWords } from "./inbox-turn-words";
 import { LAUNCH_TURN_ERROR_MAX, launchDataDirArg, launchNoteText, launchSettingStartOf, launchTurnErrorNote, writeLaunchNote, type LaunchAvailability, type LaunchChild, type LaunchHostDelivery, type LaunchHost, type LaunchHostContext, type LaunchHostResult, type LaunchLive, type LaunchPermissionContext, type LaunchTurnError, type LaunchTurnText } from "./inbox-launch-host";
+import { codexContextOf } from "./inbox-host-facts";
 import { mayHold, sameConversationStore, sawConversation } from "./inbox-launch-conversation";
 
 /** The first Codex CLI a launch starts: the Codex wake's floor (`codex queue`), so every Codex reply path is there. */
@@ -651,6 +652,13 @@ export function codexUserWords(turns: unknown): string[] {
   return words;
 }
 
+const WAKE_HEAD = /^Plannotator Inbox: .*\((msg_[0-9A-HJKMNP-TV-Z]{26})\)$/;
+/** Whether `words` are the item `head` starts: the same message id on their own first line (the thread may have been renamed since), else `head` as it is. */
+const sameItem = (words: string, head: string): boolean => {
+  const id = WAKE_HEAD.exec(head)?.[1];
+  return id ? WAKE_HEAD.exec(words.split("\n")[0]!)?.[1] === id : words.includes(head);
+};
+
 /** `codexUserWords` per turn of `thread/resume`'s turns, in order. */
 export function codexTurnWords(turns: unknown): CodexTurnWords[] {
   return Array.isArray(turns) ? turns.flatMap((turn: Rpc) => (turn && typeof turn.id === "string" ? [{ id: turn.id, words: codexUserWords(turn) }] : [])) : [];
@@ -872,7 +880,14 @@ export function createCodexLaunchHost(
     switch (message.method) {
       case "thread/tokenUsage/updated": {
         const { last, modelContextWindow } = params.tokenUsage ?? {};
+        const context = codexContextOf(last?.totalTokens, modelContextWindow);
+        if (context !== undefined && p.thread) ctx.hostFacts?.(p.thread, { context });
         if (typeof last?.totalTokens === "number") ctx.facts?.conversation(p.launchId, { tokens: last.totalTokens, window: typeof modelContextWindow === "number" ? modelContextWindow : null }, false);
+        return;
+      }
+      case "thread/settings/updated": {
+        const settings = params.threadSettings;
+        if (p.thread && settings) ctx.hostFacts?.(p.thread, { model: settings.model, effort: settings.effort });
         return;
       }
       case "turn/started": {
@@ -1148,6 +1163,7 @@ export function createCodexLaunchHost(
         });
       }
       p.ready = true;
+      ctx.hostFacts?.(id, { model: opened?.model, effort: opened?.reasoningEffort });
       if (!launch.boat && home) {
         p.store = join(home, "sessions");
         if (thread) sawConversation(ctx.launchDir(launch.id), id, p.store);
@@ -1448,7 +1464,7 @@ export function createCodexLaunchHost(
       // Its first line names the item: in the turn an earlier app-server held it for, or a later one, it went in.
       const head = turn.text.split("\n")[0]!;
       const from = how?.again ? (p.history?.findIndex((one) => one.id === how.again) ?? -1) : -1;
-      if (from >= 0 && head && p.history!.slice(from).some((one) => one.words.some((words) => words.includes(head)))) {
+      if (from >= 0 && head && p.history!.slice(from).some((one) => one.words.some((words) => sameItem(words, head)))) {
         ctx.startLog(launch.id, `deliver: already in the thread, not sent again: ${head.slice(0, 200)}`);
         return "delivered";
       }

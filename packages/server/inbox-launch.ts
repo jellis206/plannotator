@@ -99,7 +99,7 @@ import type { InboxPlace } from "@plannotator/shared/inbox/connection";
 import type { InboxRex, InboxRexStatus } from "./inbox-rex";
 import { INBOX_REX_RESUME_AFTER_BOOT_MS, inboxListingSessionAgents, inboxProcessListing, inboxRexResumeHeld, type InboxRexHeld } from "./inbox-rex-resume";
 import { inboxCardStartTitle } from "@plannotator/core/inbox-types";
-import { INBOX_ANTIGRAVITY_HOST, inboxHandoffOwner, inboxHostName, inboxId, isInboxAssistantRelay, isInboxNote, inboxLaunchInRex, inboxLaunchInOrca, inboxLaunchInT3, inboxLaunchRexUnstoppable, inboxSavedResume, type InboxComposeLaunch, type InboxLaunchInner, type InboxLaunchAgent, type InboxLaunchFrom, type InboxLaunchRecord, type InboxLaunchTrust, type InboxLaunchUntrusted, type InboxListRow, type InboxMessage, type InboxProject, type InboxRun, type InboxWaitingOn, isAgentAuthor, isPersonAuthor } from "@plannotator/core/inbox-types";
+import { INBOX_ANTIGRAVITY_HOST, inboxHandoffOwner, inboxHostName, inboxId, isInboxAssistantRelay, isInboxNote, isT3ThreadId, inboxLaunchInRex, inboxLaunchInOrca, inboxLaunchInT3, inboxLaunchRexUnstoppable, inboxSavedResume, type InboxComposeLaunch, type InboxLaunchInner, type InboxLaunchAgent, type InboxLaunchFrom, type InboxLaunchRecord, type InboxLaunchTrust, type InboxLaunchUntrusted, type InboxListRow, type InboxMessage, type InboxProject, type InboxRun, type InboxWaitingOn, isAgentAuthor, isPersonAuthor } from "@plannotator/core/inbox-types";
 import { inboxLaunchedSession, inboxRunOf, INBOX_REX_MAY_RUN, INBOX_REX_NOT_HERE_AGAIN, INBOX_REX_REFUSED_AGAIN, INBOX_REX_SERVER_AWAY_AGAIN, INBOX_REX_SHARED_AGAIN, INBOX_REX_STILL_RUNS, INBOX_RUN_IN_REX_COULDNT, INBOX_RUN_IN_REX_ELSEWHERE, INBOX_RUN_IN_REX_NO_ANSWER, INBOX_RUN_IN_REX_NO_TAB, INBOX_RUN_IN_REX_OPEN, INBOX_RUN_IN_REX_STOP, INBOX_RUN_IN_T3_AGAIN, INBOX_RUN_IN_T3_OPEN, INBOX_RUN_IN_T3_STOP, INBOX_RUN_SILENT_AFTER_MS, INBOX_RUN_START_GRACE_MS, type InboxRunHostState } from "@plannotator/core/inbox-run-line";
 import { INBOX_T3_DRIVERS } from "@plannotator/core/inbox-launch-choice";
 import { checkServerSession, INBOX_SERVER_SESSION_MISMATCH_ERROR, serverSessionMismatchBody } from "@plannotator/core/server-session";
@@ -163,6 +163,7 @@ const EPHEMERAL_READER_FILE = "super-reader.json";
 
 const AVAILABLE_TTL_MS = 30_000;
 const HOST_TTL_MS = 10_000;
+const STOP_SETTLE_MS = 3_000;
 /**
  * New message's sessions read never waits on an agent's own check (its `--version`, its sign-in read: up to 10 s
  * each) or on `ps`: it says the last answer and asks again in the background, one check per agent however many
@@ -434,6 +435,8 @@ export function createInboxLaunch(options: {
   runSteps?: RunSteps;
   /** `LaunchHostContext.codexLimits`. */
   codexLimits?: (params: unknown) => void;
+  /** `LaunchHostContext.hostFacts`. */
+  hostFacts?: LaunchHostContext["hostFacts"];
   /** Background work a launched agent at rest still waits on (inbox-waiting-jobs.ts); its own by default. */
   waitingJobs?: WaitingJobs;
   /** A started Antigravity session named itself (ACP's title update): the session's name, as the agentapi path names one. */
@@ -449,6 +452,8 @@ export function createInboxLaunch(options: {
   /** Folders agents install themselves in (Claude Code's), searched after the Inbox's PATH (none in a sandboxed test). */
   installDirs: readonly string[];
   displayFolder: (path: string) => string;
+  /** When a session's subagent ended (ms); null while it goes on or is not known (inbox-subagents.ts). */
+  subagentEndedAt?: (session: string, subagent: string) => number | null;
   /** Commands the person allowed, remembered as rule lines (inbox-permission-scope.ts). */
   rememberedPermissions?: { lines: () => readonly string[]; remember: (line: string) => void };
   readBody: (req: Request) => Promise<Record<string, unknown>>;
@@ -825,6 +830,7 @@ export function createInboxLaunch(options: {
     steps: stepFeeds,
     ...(options.facts ? { facts: options.facts } : {}),
     ...(options.codexLimits ? { codexLimits: options.codexLimits } : {}),
+    ...(options.hostFacts ? { hostFacts: options.hostFacts } : {}),
     ...(options.boat ? { boat: options.boat(launchDir) } : {}),
     sessionElsewhere: (session, launchId) => sessionElsewhere(session, launchId),
     sessionHeld: (session, launchId) => sessionHeld(session, launchId),
@@ -1088,6 +1094,10 @@ export function createInboxLaunch(options: {
           const session = (roots().find((root) => root.launch!.id === launchId && mine(root)))?.to?.session;
           const live = session ? options.live.runStateOf(session) : null;
           return live ? live.busy === false : null;
+        },
+        subagentEndedAt: (launchId, subagent) => {
+          const session = sessionIndex().byLaunch.get(launchId)?.find(mine)?.to?.session;
+          return session ? (options.subagentEndedAt?.(session, subagent) ?? null) : null;
         },
         onChange: options.onChange,
         turnOver: () => options.lookAgain?.(),
@@ -1755,6 +1765,17 @@ export function createInboxLaunch(options: {
     const under = [...(delivering.get(launchId) ?? [])];
     for (const one of under) one.controller.abort();
     await Promise.all(under.map((one) => one.done.catch(() => undefined)));
+  };
+  /**
+   * After the Inbox's stop, before its process ends or the next Inbox starts: every delivery under way has its answer and
+   * its wake wrote it down. The next Inbox reads a claim with no answer as one that may have gone, and never sends it.
+   * `STOP_SETTLE_MS` at most: an agent on boat goes on without this Inbox, so its answer may never come.
+   */
+  const settled = async () => {
+    const under = [...delivering.values()].flatMap((all) => [...all].map((one) => one.done));
+    if (under.length === 0) return;
+    await Promise.race([Promise.allSettled(under), Bun.sleep(STOP_SETTLE_MS)]);
+    await Bun.sleep(0);
   };
 
   /**
@@ -3492,6 +3513,7 @@ ${result.text}`);
     limitCount,
     supersedesWait,
     observeLimits: limits.observe,
+    settled,
     stop: () => {
       closed = true;
       if (goneAgain) clearTimeout(goneAgain);
@@ -4525,7 +4547,7 @@ ${result.text}`);
      * line's Resume), which it did not start. `turn_error`: its `failed` line is a turn that ended in an error, not a
      * failed start (its session runs on).
      */
-    agents(): { boat?: { machine: string | null }; context?: number; launch_id: string; session: string; thread_id: string; host: string; project_id: string; started_at: string; started: boolean; run: InboxRun["state"] | null; turn_error: boolean; stopped: "you" | "other" | null; scratch: string | null; scheduled: boolean; inner?: InboxLaunchInner; rex: boolean; t3: boolean; orca: boolean; adopted: boolean }[] {
+    agents(): { boat?: { machine: string | null }; context?: number; launch_id: string; session: string; thread_id: string; host: string; project_id: string; started_at: string; started: boolean; run: InboxRun["state"] | null; turn_error: boolean; stopped: "you" | "other" | null; scratch: string | null; scheduled: boolean; inner?: InboxLaunchInner; rex: boolean; t3: boolean; t3_thread?: string; orca: boolean; adopted: boolean }[] {
       return inOnePass(() =>
         roots().flatMap((root) => {
           const launch = root.launch!;
@@ -4533,7 +4555,8 @@ ${result.text}`);
           if (launch.deleted_at || !session || !hostOf(launch)) return [];
           const run = runOfRoot(root);
           const holds = launch.boat ? options.facts?.of(launch.id)?.conversation : null;
-          return [{ ...(launch.boat ? { boat: { machine: context.boat?.machineOf(launch.id) ?? null } } : {}), ...(holds?.window ? { context: Math.min(100, Math.round((holds.tokens / holds.window) * 100)) } : {}), launch_id: launch.id, session, thread_id: root.thread_id, host: launch.agent, project_id: root.project_id, started_at: launch.started_at, started: !!launch.session_ref, run: run?.state ?? null, turn_error: run?.turn_error === true, stopped: stoppedBy(root, run), scratch: launch.scratch ? basename(launch.folder) : null, scheduled: !!root.scheduled_run, ...(launch.inner ? { inner: launch.inner } : {}), rex: inboxLaunchRexUnstoppable(launch), t3: inboxLaunchInT3(launch), orca: inboxLaunchInOrca(launch), adopted: !!launch.adopted_session }];
+          const t3 = inboxLaunchInT3(launch);
+          return [{ ...(launch.boat ? { boat: { machine: context.boat?.machineOf(launch.id) ?? null } } : {}), ...(holds?.window ? { context: Math.min(100, Math.round((holds.tokens / holds.window) * 100)) } : {}), launch_id: launch.id, session, thread_id: root.thread_id, host: launch.agent, project_id: root.project_id, started_at: launch.started_at, started: !!launch.session_ref, run: run?.state ?? null, turn_error: run?.turn_error === true, stopped: stoppedBy(root, run), scratch: launch.scratch ? basename(launch.folder) : null, scheduled: !!root.scheduled_run, ...(launch.inner ? { inner: launch.inner } : {}), rex: inboxLaunchRexUnstoppable(launch), t3, ...(t3 && launch.session_ref && isT3ThreadId(launch.session_ref) ? { t3_thread: launch.session_ref } : {}), orca: inboxLaunchInOrca(launch), adopted: !!launch.adopted_session }];
         }),
       );
     },
@@ -4629,18 +4652,19 @@ ${result.text}`);
     },
 
     /**
-     * Each launch's run line now, as a string that changes when what the thread shows of it would, and its thread. Two
-     * parts move without news: `last_output_at`, with every output (`silent` says what the line draws of it), and a
+     * Each launch's run line now (`threadId`: that thread's only), as a string that changes when what the thread shows
+     * of it would, and its thread. Two parts move without news: `last_output_at`, with every output (`silent` says what the line draws of it), and a
      * clone's percent, which counts here as the windows were last told of it (every 5 points: at most 21 a clone).
      */
-    lines(): { thread_id: string; line: string }[] {
+    lines(threadId?: string): { thread_id: string; line: string }[] {
       return inOnePass(() => {
         const waiting = new Map<string, number>();
         const waits = (agent: string) => {
           if (!waiting.has(agent)) waiting.set(agent, limitCount(agent));
           return waiting.get(agent)!;
         };
-        return roots().map((root) => {
+        const asked = threadId === undefined ? roots() : roots().filter((root) => root.thread_id === threadId);
+        return asked.map((root) => {
           const id = root.launch!.id;
           const run = runOfRoot(root);
           if (!run) return { thread_id: root.thread_id, line: `${id}:-` };

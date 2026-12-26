@@ -1,10 +1,8 @@
 import type { InboxListRow, InboxPriorityBefore } from '@plannotator/core/inbox-types';
 import { inboxApi } from './api';
 import type { InboxToastModel } from './components/Toast';
-import { waitsInPriority } from './priority';
 
 interface PriorityHost {
-  rowOf: (threadId: string) => InboxListRow | undefined;
   showError: (cause: unknown) => void;
   showToast: (toast: Omit<InboxToastModel, 'id'>) => void;
   dismissToast: () => void;
@@ -14,8 +12,8 @@ interface PriorityHost {
   sortPriority: () => void;
 }
 
-export function priorityWrites({ rowOf, showError, showToast, dismissToast, afterWrite, say, sortPriority }: PriorityHost) {
-  const write = async (threadId: string, change: false | { restore: InboxPriorityBefore }): Promise<InboxPriorityBefore | null> => {
+export function priorityWrites({ showError, showToast, dismissToast, afterWrite, say, sortPriority }: PriorityHost) {
+  const write = async (threadId: string, change: boolean | { restore: InboxPriorityBefore }): Promise<InboxPriorityBefore | null> => {
     try {
       const { before } = await inboxApi.priority(threadId, change);
       await afterWrite([threadId]);
@@ -26,23 +24,23 @@ export function priorityWrites({ rowOf, showError, showToast, dismissToast, afte
       return null;
     }
   };
-  const clearRanking = async (row: Pick<InboxListRow, 'thread_id' | 'subject'>) => {
+  /** Add to Priority (`on`) and Remove from Priority. */
+  const setPriority = async (row: Pick<InboxListRow, 'thread_id' | 'subject'>, on: boolean) => {
     const threadId = row.thread_id;
     const subject = row.subject ?? '(no subject)';
-    const before = await write(threadId, false);
+    const before = await write(threadId, on);
     if (!before) return;
-    const now = rowOf(threadId);
-    const stays = now !== undefined && waitsInPriority(now);
+    const lead = on ? 'Added to Priority' : 'Removed from Priority';
     showToast({
       icon: 'check',
-      lead: stays ? 'Back in its usual place' : 'Ranking cleared',
+      lead,
       detail: `“${subject}”`,
-      speech: stays ? `“${subject}” is back in its usual place.` : `Ranking of “${subject}” cleared.`,
+      speech: `${lead}: “${subject}”.`,
       onUndo: () => {
         dismissToast();
-        void write(threadId, { restore: before }).then((undone) => undone && say('Back in Priority.'));
+        void write(threadId, { restore: before }).then((undone) => undone && say(on ? 'Removed from Priority.' : 'Back in Priority.'));
       },
     });
   };
-  return { clearRanking };
+  return { setPriority };
 }

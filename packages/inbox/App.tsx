@@ -25,7 +25,7 @@ import { QueryClientProvider, useQueryClient } from '@tanstack/react-query';
 import { useInboxQueryClient } from './data/threadMemory';
 import { useHeldWrites } from './data/heldWrites';
 import { useMachineViews } from './data/machineViews'; import { onOwnLaterNew } from './data/later'; import { isInboxLaterId } from '@plannotator/core/inbox-later';
-import { useArchivedTotal } from './data/archivedTotal';
+import { archivedKey, useArchivedTotal } from './data/archivedTotal';
 import { pruneThreads, readThread, staleThreads } from './data/queries/thread';
 import { NO_STREAM, createStreamedList } from './data/streamedList';
 import { listCursorOf, listHasRecord, putList, readListTaking, useListModel, type ListCursor } from './data/queries/list';
@@ -38,7 +38,7 @@ import { applyStreamRecord, outboxDelivered, staleMachineRecord } from './data/a
 import { rereadFilesSentElsewhere, threadFilesCanMove } from './data/queries/files';
 import { hearMachines } from './data/machineStates';
 import { useRowWrites, type RowDrawing } from './data/actions/rows';
-import { keepSavedQuestions } from './data/actions/picks';
+import { keepSavedQuestions, useKeptPicks } from './data/actions/picks';
 import { useSettingsSaves } from './data/actions/settings';
 import { useListShown } from './app/useListView';
 import { escapeOnPage } from './app/reviewsEscape';
@@ -149,7 +149,7 @@ import { paneThread } from './panes/model';
 import { ThreadPanes, paneRoute } from './panes/ThreadPanes';
 import { BesideContext, besideOf, splitViewOn } from './panes/beside';
 import { useSidebarHold } from './panes/sidebarHold';
-import { createPanesOnScreen } from './panes/onScreen';
+import { usePanesOnScreen } from './panes/usePanesOnScreen';
 import { usePaneOpening, usePaneReads, useShownReads } from './panes/usePaneOpens';
 import { useCoordinatorPane } from './panes/coordinatorPane';
 import { useRoutePanes } from './panes/useRoutePanes';
@@ -211,6 +211,7 @@ import { focusFirst, focusWhenDrawn, landFocusAfterTour, type FocusTarget } from
 import { projectWrites } from './projectWrites';
 import { priorityWrites } from './priorityWrites';
 import { snoozeWrites } from './snoozeWrites';
+import { bringsBack } from './broughtBack';
 import { agentWrites, type AgentDeleteAsk } from './agentWrites';
 import { archiveWrites } from './archiveWrites';
 import { archiveLeave, keepLeft, leftOnBack } from './archiveLeave';
@@ -640,7 +641,7 @@ function Inbox() {
   /** The thread whose reply box opens once it is on screen (the warning toast's Reply). */
   const [replyFor, setReplyFor] = useState<string | null>(null);
   /** Each pane's thread on screen and whether anything covers it (panes/onScreen.ts). */
-  const [panesOnScreen] = useState(createPanesOnScreen);
+  const { panesOnScreen, shown: paneShown } = usePanesOnScreen(() => routeRef.current.thread);
   const [openThreadCovered, setOpenThreadCovered] = useState(false);
   const { refresh: readAccounts } = useOverview();
   const notifications = useInboxNotifications({
@@ -649,8 +650,7 @@ function Inbox() {
     // Agent news rings the doorbell by its rules and the person's choice (sound.ts); notices it rang for are silent.
     onAgentNews: sound.arrived,
     otherTabInFront: () => sound.otherTabInFront(),
-    // A question in the thread the person has open and visible raises nothing (the tab in front is notify.ts's check).
-    threadOnScreen: (threadId) => panesOnScreen.shows(threadId) && routeRef.current.thread === threadId,
+    ...paneShown,
     onSettings: (next) => setSettings((current) => (current ? { ...current, notifications: next } : current)),
     // A notification click adopts the current list even if a thread is already open (settle.ts).
     openThread: (threadId) => {
@@ -1901,7 +1901,7 @@ function Inbox() {
   }, [route.page, updateKey, loadUpdateDetails]);
 
   // Settings' Archived count in its nav: read while Settings is open, again when the store moves or a Delete changes the sizes.
-  const archivedTotal = useArchivedTotal(route.page === 'settings', latest?.cursor ?? null, store);
+  const archivedTotal = useArchivedTotal(route.page === 'settings', archivedKey(latest?.cursor ?? null, machines, outbox), anyMachineLinked, store);
 
   // "← Inbox" returns to where the person was before Settings: the last hash that was not a Settings page,
   // so moving between sections never changes where Back goes (Workspaces' BackLink).
@@ -2795,11 +2795,10 @@ function Inbox() {
 
   const acknowledge = async (threadId: string, messageId: string, on: boolean, agent: string, reaction?: InboxReaction | null, was?: InboxReaction | null) => {
     try {
-      await inboxApi.ack(messageId, on, reaction);
+      await (on ? inboxApi.ack(messageId, on, reaction) : bringsBack(threadId, inboxApi.ack(messageId, on, reaction)));
     } catch (cause) {
       showToast(ackErrorToast(cause, messageId));
-      await afterWrite();
-      return;
+      return void (await afterWrite());
     }
     await afterWrite([threadId]);
     if (!on) {
@@ -2874,7 +2873,7 @@ function Inbox() {
   const { snooze, unsnooze, restoreSnooze } = snoozeWrites({ rowOf, threadRow: () => threadRow, showError, showToast, dismissToast, afterWrite, say, armSlide, setShown, shownRef, routeRef, latestRef, listCovered, snoozeMoved, snoozedThisLoad });
 
   const sortPriority = () => void (priorityShown.current && sortedWhole());
-  const { clearRanking } = priorityWrites({ rowOf, showError, showToast, dismissToast, afterWrite, say, sortPriority });
+  const { setPriority } = priorityWrites({ showError, showToast, dismissToast, afterWrite, say, sortPriority });
   const closeOpenThread = () => (fromCard ? backToCard() : close({ ...routeRef.current, thread: null, file: null }));
   // Every archive made here: its rows leave the list at once, and the open thread closes (archiveLeave.ts).
   const archiveLeaves = archiveLeave({ shownRef, setShown, armSlide, leaving, routeRef, closeThread: closeOpenThread, panesBeside: () => routeRef.current.page === 'inbox' && paneCount(windowPanes.layout) > 1 });
@@ -3004,7 +3003,7 @@ function Inbox() {
    */
   const rowAction = (row: InboxListRow, action: RowMenuAction): Promise<boolean | void> | void => {
     if (action === 'pin' || action === 'unpin') return void setPin(row, action === 'pin');
-    if (action === 'priority-remove') return void clearRanking(row);
+    if (action === 'priority-add' || action === 'priority-remove') return void setPriority(row, action === 'priority-add');
     if (action === 'read') return markRead(row.thread_id, true);
     if (action === 'mark-unread') return markUnread(row.thread_id);
     if (action === 'unsnooze') return void unsnooze(row);
@@ -4850,7 +4849,7 @@ function Inbox() {
         storeError={storeError}
         onReadStore={readStore}
         sound={settings?.sound ? sound : undefined}
-        archived={<ArchivedBlock refreshKey={latest?.cursor ?? null} onUnarchive={unarchiveFromSettings} />}
+        archived={<ArchivedBlock refreshKey={archivedKey(latest?.cursor ?? null, machines, outbox)} machines={machines} onUnarchive={unarchiveFromSettings} />}
         activity={
           <ActivityChart
             projects={ownProjects}
@@ -5478,7 +5477,7 @@ function Inbox() {
             phone, stack, full, fromCard, fileOpen, staleNotice, reconnectLine, notifyAgainIn: notifyAgain ? notifyAgainThread : null, notifications,
             soundOn: sound.settings.enabled, settings, saveTour, go, leave, close, openCompose, pullReviewOf, reviewView, pullsShown, stepsBus,
             boardEnabled, cards, backToCard, openThreadRow, rowOf: (id) => latestRows.get(id) ?? null, snoozeBack, refreshThread, readReply: paneReads.readReply, refreshList, listOfSend: (id, seq) => streamReads.current.ofSend(id, seq), shown,
-            markRead, markUnread, acknowledge, markAction, archive, pinnedIds, pinsOn, machines, setPin, clearRanking, snoozeOn, snooze, unsnooze,
+            markRead, markUnread, acknowledge, markAction, archive, pinnedIds, pinsOn, machines, setPin, setPriority, snoozeOn, snooze, unsnooze,
             setMachineUpdateOpen, threadAgentContext, replyFor, setReplyFor, draftSignals, filesSignals, ask, askReply, setAskReply,
             patchQuestions, onPickSaves, afterWrite, rowPatches, decideInThread, decideQuestion, searchLanding, decideLanding, landed, canvasReply, setCanvasReply,
             seenOnSight, trackLook, panesOnScreen, setOpenThreadCovered, listTitle, setThreadFull, leaveFull, showToast,
@@ -5970,8 +5969,8 @@ function Inbox() {
 }
 
 export function InboxApp() {
-  // The window's one cache (data/client.ts): threads by id, the writes on their way.
-  const queryClient = useInboxQueryClient();
+  const queryClient = useInboxQueryClient(); // The window's one cache (data/client.ts): threads by id, the writes on their way.
+  useKeptPicks(queryClient);
   return (
     <QueryClientProvider client={queryClient}>
       <ThemeProvider defaultTheme="system">
