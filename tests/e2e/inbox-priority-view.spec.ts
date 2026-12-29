@@ -73,7 +73,7 @@ async function marks(m: Machine, threads: object[]) {
 type Ranked = { thread_id: string };
 const ranking = async () => ((await read<{ ranking?: Ranked[] }>(desk, '/api/inbox/threads?machines=1')).ranking ?? []).map((r) => r.thread_id);
 
-async function open(browser: Browser, width = 1900, height = 1000, scheme: 'dark' | 'light' = 'dark', touch = false): Promise<Page> {
+async function open(browser: Browser, { width = 1900, height = 1000, scheme = 'dark', touch = false, priority = true }: { width?: number; height?: number; scheme?: 'dark' | 'light'; touch?: boolean; priority?: boolean } = {}): Promise<Page> {
   const context = await browser.newContext({ viewport: { width, height }, colorScheme: scheme, deviceScaleFactor: 2, ...(touch ? { hasTouch: true, isMobile: true } : {}) });
   await context.addInitScript(
     (mode) => {
@@ -88,12 +88,12 @@ async function open(browser: Browser, width = 1900, height = 1000, scheme: 'dark
   contexts.push(context);
   const page = await context.newPage();
   await page.goto(base(desk));
-  await toPriority(page);
+  if (priority) await toPriority(page);
   return page;
 }
 /** Every page load opens on New: Priority is picked. */
 const toPriority = (page: Page) => page.locator('[data-view-switch-to="priority"]').click();
-const drawn = (page: Page) => page.locator('[data-priority-list] [data-thread-id]').evaluateAll((els) => els.map((el) => el.getAttribute('data-thread-id')!));
+const drawn = (page: Page) => page.locator('[data-priority-list] [data-thread-id]:has([data-priority-place])').evaluateAll((els) => els.map((el) => el.getAttribute('data-thread-id')!));
 const listRow = (page: Page, id: string) => page.locator(`[data-priority-list] .ib-rw[data-row="${id}"]`);
 const ask = (q: string, wait = '') => ['Details are in the thread.', '', ':::question', q, ...(wait ? [wait] : []), '', '- [ ] Yes', '- [ ] No', ':::'].join('\n');
 
@@ -168,7 +168,8 @@ test('the ranked list, a linked computer\'s rows in it; what only waits, here or
   await page.screenshot({ path: join(shots, 'old-marks-row-menu.png') });
   await page.keyboard.press('Escape');
   await to('[data-view-switch-to="priority"]');
-  await expect(listRow(page, ids.linked).locator('[data-priority-reason]')).toContainText('Blocks 2 agents');
+  await expect(listRow(page, ids.linked).locator('[data-priority-reason]')).toHaveText('waiting on your yes / no to clear harbor CI');
+  await expect(listRow(page, ids.linked).locator('[data-priority-end]')).toHaveText('Holds up 5');
   await page.mouse.move(1500, 960);
   await page.screenshot({ path: join(shots, 'priority-list.png') });
 
@@ -245,7 +246,9 @@ test('Add to Priority on a thread here and on a linked computer: each in its pla
     await listRow(page, id).locator('[data-thread-id]').click({ button: 'right' });
     await page.locator('[data-row-menu] [data-row-action="priority-remove"]').click();
     await expect(page.locator('[data-inbox-toast]')).toContainText('Removed from Priority');
-    await expect(listRow(page, id)).toHaveCount(0);
+    // It asks the person something, so its row stays, under Waiting on you.
+    await expect(listRow(page, id).locator('[data-priority-place]')).toHaveCount(0);
+    await expect(listRow(page, id)).toBeVisible();
   }
   await expect.poll(ranking, { timeout: 15_000 }).toEqual(whole);
 });
@@ -274,7 +277,7 @@ test('a ranked thread with nothing to answer, here and on a linked computer: Rem
 test('every width, light too: nothing spills, and a phone opens a row', async ({ browser }) => {
   for (const scheme of ['dark', 'light'] as const)
     for (const width of [320, 390, 700, 1024, 1440]) {
-      const page = await open(browser, width, 844, scheme, width < 500);
+      const page = await open(browser, { width, height: 844, scheme, touch: width < 500 });
       await expect.poll(async () => (await drawn(page)).length, { timeout: 15_000 }).toBe(3);
       const arrow = listRow(page, ids.linked).locator('[data-priority-open]');
       if (width < 500) await expect(arrow).toHaveCSS('opacity', '1');
@@ -305,14 +308,14 @@ test('an answered thread leaves; the linked computer away keeps its rows; the th
   await page.screenshot({ path: join(shots, 'linked-away.png') });
 });
 
-test('picking shows its marks in the place\'s stead; archived threads leave; nothing left has its own words', async ({ browser }) => {
+test('picking shows its marks in the place\'s stead; archived threads leave; nothing ranked leaves what waits', async ({ browser }) => {
   test.setTimeout(120_000);
   await start(tower);
   const page = await open(browser);
   await expect.poll(async () => (await drawn(page)).length, { timeout: 15_000 }).toBe(2);
   await listRow(page, ids.stopped).locator('[data-thread-id]').click({ button: 'right' });
   await page.locator('[data-row-menu] [data-row-action="select"]').click();
-  await expect(listRow(page, ids.stopped).locator('[data-priority-place]')).toBeHidden();
+  await expect(listRow(page, ids.stopped).locator('[data-priority-place]')).toHaveCount(0);
   await page.screenshot({ path: join(shots, 'picking.png') });
   await page.keyboard.press('Escape');
   await expect(listRow(page, ids.stopped).locator('[data-priority-place]')).toHaveText('1');
@@ -323,9 +326,45 @@ test('picking shows its marks in the place\'s stead; archived threads leave; not
     }).toPass({ timeout: 30_000 });
     await expect.poll(() => drawn(page), { timeout: 15_000 }).not.toContain(id);
   }
-  await expect(page.getByText('Nothing in Priority. Add a thread from its menu.')).toBeVisible();
-  await page.goto(base(desk));
-  await toPriority(page);
-  await expect(page.getByText('Nothing in Priority. Add a thread from its menu.')).toBeVisible();
+  await expect(page.locator('[data-list-part="waiting"]')).toBeVisible();
+  await expect(page.locator('[data-priority-place]')).toHaveCount(0);
   await page.screenshot({ path: join(shots, 'priority-empty.png') });
+  await page.goto(base(desk));
+  await expect(page.locator('[data-view-switch-to="recent"]')).toBeVisible();
+  await expect(page.locator('[data-view-switch-to="priority"]')).toBeVisible();
+  await page.mouse.move(1500, 960);
+  await page.screenshot({ path: join(shots, 'button-nothing-in-priority.png') });
+});
+
+test('a thread ranked only on the linked computer is ranked here, stays so while that computer is away, and is not once taken out there', async ({ browser }) => {
+  test.setTimeout(120_000);
+  const codex = agents[1]!;
+  const button = (page: Page) => page.locator('[data-view-switch-to="priority"]');
+  const page = await open(browser, { priority: false });
+  await button(page).click();
+  await expect.poll(() => drawn(page)).toEqual([]);
+  const far = String((await codex.send({ project_path: scratchProject(join(tower.root, 'code'), 'harbor-far'), subject: 'Cache keys: rotate them tonight?', body: ask('Rotate the cache keys tonight?'), agent_session: 'ses_far_only', priority: { why: 'the nightly run waits on it', urgency: 'high' } } as Parameters<SimAgent['send']>[0])).thread_id);
+  await expect.poll(ranking, { timeout: 30_000 }).toEqual([far]);
+  await page.reload();
+  await expect(page.locator('[data-machine-away]')).toHaveCount(0, { timeout: 30_000 });
+  await page.mouse.move(1500, 960);
+  await page.screenshot({ path: join(shots, 'button-one-in-priority.png') });
+  await button(page).click();
+  await expect.poll(() => drawn(page), { timeout: 15_000 }).toEqual([far]);
+  expect(cli(tower, 'stop').status).toBe(0);
+  await page.waitForTimeout(3000);
+  await page.reload();
+  await button(page).click();
+  await expect.poll(() => drawn(page), { timeout: 15_000 }).toEqual([far]);
+  await start(tower);
+  const { serverSession } = await read<{ serverSession: string }>(tower, '/api/inbox/health');
+  await expect(async () => {
+    const put = await fetch(`${base(tower)}/api/inbox/threads/${far}/priority`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ serverSession, priority: false }) });
+    expect(put.status).toBe(200);
+  }).toPass({ timeout: 15_000 });
+  await expect.poll(ranking, { timeout: 45_000 }).toEqual([]);
+  await page.reload();
+  await button(page).click();
+  await expect(page.locator(`[data-thread-id="${far}"]`).first()).toBeVisible();
+  expect(await drawn(page)).toEqual([]);
 });

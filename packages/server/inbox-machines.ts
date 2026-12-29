@@ -34,6 +34,7 @@ import { checkServerSession, INBOX_SERVER_SESSION_MISMATCH_ERROR, serverSessionM
 import { InboxError, inboxDir } from "@plannotator/shared/inbox/schema";
 import { inboxSnoozeRefusal, inboxSnoozeRunning } from "@plannotator/core/inbox-snooze";
 import { refuseInboxSnoozeUntil } from "@plannotator/shared/inbox/snoozes";
+import { AGENT_DONE_MARK, type AgentDoneAnswer } from "./inbox-agent-done";
 import { checkAgentRename } from "@plannotator/shared/inbox/agent-rename-check";
 import { isSameOriginOrNoOrigin } from "@plannotator/shared/request-origin";
 import { isForwardedHtmlAssetPath } from "@plannotator/shared/inbox/tailnet";
@@ -186,6 +187,7 @@ export interface InboxMachinesContext {
   computerName: () => string;
   /** Which of this Inbox's own threads its windows show may have changed (`ownStepsShown`). */
   ownStepsWatched?: () => void;
+  ownFilesShown?: (ids: readonly string[]) => void;
   door: InboxMachineDoor;
   readBody: (req: Request) => Promise<Record<string, unknown>>;
   json: (body: unknown, status?: number) => Response;
@@ -204,6 +206,8 @@ export interface InboxMachinesContext {
   rulesSaid?: (machine: string, value: SharedRules) => void;
   /** A linked machine's list was read: this Inbox takes its saved reaction emoji when that set is newer. */
   reactionsSaid?: (value: SharedReactions) => void;
+  /** Whether a settled write is still asked about past its keep, by its key. */
+  outboxStillNeeds?: (key: string) => boolean;
   /** A linked computer's list was read, one that keeps the one set (mark `capability-set`): this Inbox takes each newer flip. */
   capabilitySetSaid?: (value: CapabilitySet) => void;
   /** Grid is on here (experimental): only then are linked machines asked for Grid's fields and looks. */
@@ -219,6 +223,8 @@ export interface InboxMachinesContext {
   /** A linked computer's live sessions moved, and its list is read again: the windows are told with this Inbox's own (`tellDeliveries`). */
   /** The computers linked now: at the start, and each time one is linked or unlinked (`added`: the one just linked). */
   onLinks?: (linked: ReadonlySet<string>, added: string | null) => void;
+  /** A link was made, and its computer said what it takes (`marks`), after a restart too. False: not done, called again at `goOver`. */
+  onLinked?: (machine: string) => boolean;
   onDeliveries?: (change: { sessions: boolean; agents: boolean; labels: boolean; moved: InboxMoved | null }) => void;
   /** A write whose file kept failing to go to a linked computer put its words and files in this Inbox's Drafts. */
   onDraftsKept?: () => void;
@@ -437,6 +443,8 @@ export interface MachineResolveAnswer {
   name: string;
   resolved_at: string | null;
   held: string | null;
+  /** That machine's answer to the agent's Done (inbox-agent-done.ts). */
+  done?: AgentDoneAnswer;
 }
 
 /** What a held write says, by its machine's state: the same words as the window's `heldWords` (packages/inbox/api.ts). A revoked machine is forgotten as it is revoked, so it never holds one here. */
@@ -568,7 +576,7 @@ export function forwardedFileReadRefusal(route: string, req: Request): { status:
 }
 /** A launched agent's buttons on another machine (remote launch): Stop, Try again, Trust folder, Delete; a subagent's Stop; the saved line's Resume. */
 const LAUNCH_ROUTE = /^(launch\/settings|launch\/[^/]+\/(stop|retry|trust|delete)|threads\/[^/]+\/subagents\/stop|messages\/[^/]+\/resume)$/;
-/** New message, and a reply sent to a new session in place of one that ended: both carry `to.launch`. */
+/** New message, and a reply sent to a new session in place of one that ended (both carry `to.launch`), or one that starts agents (`starts`). */
 const LAUNCHES_WITH_TO = /^messages(\/[^/]+\/reply)?$/;
 /** A routine's write there (make, edit, turn, run, stop, delete, bring back, a change seen): that computer takes it only from a window. */
 const ROUTINE_WRITE = /^scheduled(\/sch_[^/]+(\/(on|off|run|stop|delete|restore|seen))?)?$/;
@@ -581,8 +589,9 @@ const SUPER_WRITE = /^super(\/sch_[^/]+(\/(on|off|delete|restore))?)?$/;
  */
 export function startsAgentThere(route: string, body: Record<string, unknown>): boolean {
   if (LAUNCH_ROUTE.test(route) || ROUTINE_WRITE.test(route) || SUPER_WRITE.test(route)) return true;
-  const to = body.to;
-  return LAUNCHES_WITH_TO.test(route) && !!to && typeof to === "object" && "launch" in to;
+  if (!LAUNCHES_WITH_TO.test(route)) return false;
+  const { to, starts } = body;
+  return (!!to && typeof to === "object" && "launch" in to) || (Array.isArray(starts) && starts.length > 0);
 }
 /** A thread id the window names in `X-Plannotator-Thread`: kept on the outbox entry only, never sent on. */
 const THREAD_HINT = /^[A-Za-z0-9_-]{8,80}$/;
@@ -631,7 +640,7 @@ function pick(headers: Headers, names: readonly string[]): Record<string, string
 
 export function createInboxMachines(context: InboxMachinesContext) {
   const links = InboxLinks.open(context.dataDir);
-  const outbox = InboxOutbox.open(context.dataDir, context.now);
+  const outbox = InboxOutbox.open(context.dataDir, context.now, context.outboxStillNeeds);
   const peers = new Map<string, PeerLink>();
   const machinePulls = createMachinePulls({ peers: () => peers.values() });
   const addressEnv = context.addressCheckEnv ?? process.env;
@@ -756,6 +765,7 @@ export function createInboxMachines(context: InboxMachinesContext) {
   const runStepWatch = createMachineRunSteps({
     self: links.selfId,
     ownChanged: () => context.ownStepsWatched?.(),
+    ownFiles: (ids) => context.ownFilesShown?.(ids),
     ready: (machine) => {
       const peer = peers.get(machine);
       return peer?.state === "online" && peer.list?.marks.includes(INBOX_RUN_STEPS_MARK) === true;
@@ -887,13 +897,28 @@ export function createInboxMachines(context: InboxMachinesContext) {
   /** Save a link (rule 19: a second link to the same id replaces the first) and start its line. A replaced link's old way back is revoked. */
   const save = (record: InboxLinkRecord) => {
     const old = links.get(record.id);
-    links.put(record);
+    links.put({ ...record, made: true });
     if (old?.device_id && old.device_id !== record.device_id) context.door.revokeDevice(old.device_id);
-    startPeer(record);
+    startPeer({ ...record, made: true });
+  };
+
+  const goOver = (machine: string): void => {
+    if (!links.get(machine)?.made || !peers.get(machine)?.list) return;
+    let done = true;
+    try {
+      done = context.onLinked?.(machine) ?? true;
+    } finally {
+      const kept = links.get(machine);
+      if (kept && done) {
+        const { made: _made, ...record } = kept;
+        links.put(record);
+      }
+    }
   };
 
   const startPeer = (link: InboxLinkRecord) => {
     peers.get(link.id)?.stop();
+    let made = link.made === true;
     /** Online with the `coordinators` mark: when it becomes so, its coordinators are read (they may have changed while it was away). */
     let coordinatorsReady = false;
     /** Online with the `run-steps` mark: when it becomes so, it is told which of its launches the windows here show. */
@@ -918,6 +943,10 @@ export function createInboxMachines(context: InboxMachinesContext) {
         const stepsReady = peer.state === "online" && peer.list?.marks.includes(INBOX_RUN_STEPS_MARK) === true;
         if (stepsReady && !runStepsReady) runStepWatch.online(link.id);
         runStepsReady = stepsReady;
+        if (made && peer.list) {
+          made = false;
+          goOver(link.id);
+        }
         machinesChanged();
       },
       // A snooze or a star moves no cursor, so nothing in the machines block changes: the windows are told in a frame of its own.
@@ -1664,12 +1693,19 @@ export function createInboxMachines(context: InboxMachinesContext) {
   /**
    * An agent's `resolve_message` of a linked machine's thread: the window's Archive route there, carrying the agent
    * (`by`), so that machine writes it as the agent's archive. `agent` null: the person's own press (Stop coordinator),
-   * so no `by`. Null: no linked machine lists the thread.
+   * so no `by`, and an archive. Null: no linked machine lists the thread. An agent's is its Done, with the newest message known here;
+   * a machine too old to keep one would archive what the person has not read, so it is refused here, nothing sent.
    */
   const resolveThread = async (threadId: string, resolved: boolean, agent: { session: string | null; host: string | null } | null): Promise<MachineResolveAnswer | null> => {
     const owner = linkedThreadOwner(threadId);
     if (!owner) return null;
-    const { machine, name } = owner;
+    const { peer, row, machine, name } = owner;
+    if (agent && peer.list!.marks.includes(AGENT_DONE_MARK)) {
+      const { body, held } = await agentWriteThere(machine, name, threadId, `threads/${encodeURIComponent(threadId)}/agent-done`, { done: resolved, agent, newest_at: row.last_at });
+      const done = body.done as Partial<AgentDoneAnswer> | undefined;
+      return { machine, name, resolved_at: null, held, ...(!held && typeof done?.text === "string" ? { done: { moved: done.moved === true, text: done.text } } : {}) };
+    }
+    if (agent && resolved) throw new InboxError("machine_needs_update", `Update Plannotator on ${name}: agents cannot move its threads to Done yet. Nothing changed.`);
     const by = !agent ? undefined : agent.session || agent.host ? { ...(agent.host ? { host: agent.host } : {}), ...(agent.session ? { session: agent.session } : {}) } : { name: "agent" };
     const { body, held } = await agentWriteThere(machine, name, threadId, `messages/${encodeURIComponent(threadId)}/resolve`, { resolved, ...(by ? { by } : {}) });
     const thread = body.thread as { resolved_at?: unknown } | undefined;
@@ -1782,6 +1818,7 @@ export function createInboxMachines(context: InboxMachinesContext) {
         // It would start outside the ticked projects: that build does not read them.
         if (body.only !== undefined && given.only !== true) throw older();
         if ((body.verb === "steps" || namedSteps) && given.steps !== true) throw older();
+        if (body.verb === "hand" && given.hand !== true) throw older();
         if (body.verb === "take-back" && given.takeBack !== true) throw older();
       } catch (error) {
         commandsGoing.delete(going);
@@ -2281,12 +2318,17 @@ export function createInboxMachines(context: InboxMachinesContext) {
     hasTailnetLinks: tailnetLinked,
     /** A linked machine's name, or null when it is not linked. */
     nameOf: (machine: string): string | null => links.get(machine)?.name ?? null,
+    /** Linked, and `onLinked` still to come: nothing is sent to its agents before that. */
+    justLinked: (machine: string): boolean => links.get(machine)?.made === true,
+    goOver,
     /** Whether it answers now. */
     isOnline: (machine: string): boolean => peers.get(machine)?.state === "online",
     /** Every linked machine's id (a Ship tells each of them, inbox-ship-watch.ts `onStart`). */
     linkedIds: (): string[] => links.list().map((link) => link.id),
     /** Whether that computer's list, as last read, says it takes `mark`. */
     takes: (machine: string, mark: InboxLinkedMark): boolean => inboxMarksHave(peers.get(machine)?.list?.marks, mark),
+    /** Its list was not read yet, and the first try to reach it is still going: what it takes is not known. */
+    notReadYet: (machine: string): boolean => peers.get(machine)?.state === "connecting" && !peers.get(machine)?.list,
     machinesView,
     /** Another set of windows is open: the launches they show are told (inbox-machine-run-steps.ts). */
     windowsChanged: () => runStepWatch.windowsChanged(),

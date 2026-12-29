@@ -28,10 +28,12 @@ import { onListAsked, tellListAsked } from './listAsked';
 import { setThisWindowId, windowStamp } from './thisWindow';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { InboxAuthor, InboxListRow, InboxMessage, InboxNotifyReach, InboxSectionId } from '@plannotator/core/inbox-types';
+import { inboxRowInDone } from '@plannotator/core/inbox-types';
 import { inboxPermissionCommandLine, isInboxPermissionSession } from '@plannotator/core/inbox-permission';
 import { inboxQuestionWaitsForList, parseInboxQuestionBlocks } from '@plannotator/core/inbox-questions';
 import { INBOX_TURN_FAILED_WORDS } from '@plannotator/core/inbox-run-line';
 import { inboxApi, type InboxEvent, type ListModel, type NotificationSettings } from './api';
+import { AWAY_QUIET_MS, createAwayQuestions } from './awayQuestions';
 import { broughtBack } from './broughtBack';
 import { machineState } from './data/heard';
 import { formatCount, plural } from './format';
@@ -436,8 +438,8 @@ export interface InboxNotifications {
   dismissSlept: () => void;
   /** Raise a test notice now (Settings): the browser may accept it while the system hides it. */
   sendTest: () => Promise<TestResult>;
-  /** Every event-stream line, before the debounced list read. */
-  observe: (event: InboxEvent | null) => void;
+  /** Every event-stream line, before the debounced list read. `caughtUp`: the linked computer it came late from. */
+  observe: (event: InboxEvent | null, caughtUp?: string | null) => void;
   /** After a list read: raise what the lines brought (and remember the threads it shows). */
   flush: (list: ListModel) => void;
   /** Questions waiting on the person across linked computers. Undefined while off or before its first read. */
@@ -545,6 +547,11 @@ export function useInboxNotifications(options: {
   const pendingNews = useRef<string[]>([]);
   /** New failed-turn notes (message id and claim key), waiting for the list read. */
   const pendingFailed = useRef<{ messageId: string; key: string }[]>([]);
+  const away = useRef<ReturnType<typeof createAwayQuestions> | undefined>(undefined);
+  away.current ??= createAwayQuestions();
+  const awayTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const lastList = useRef<ListModel | null>(null);
+  useEffect(() => () => clearTimeout(awayTimer.current), []);
   /** The last list read that came before the settings: flushed once they are read. */
   const waitingList = useRef<ListModel | null>(null);
   /** The threads of the current burst, with their project names and whether they ask. */
@@ -650,8 +657,11 @@ export function useInboxNotifications(options: {
     // one when an answer arrives, or take a new question from the tab in front.
     const keys = unseen.map((d) => d.id);
     if (!keys.length || (!front && tabsRef.current.otherInFront?.())) {
-      // An answer with an Inbox tab in front closes the notice instead of raising a smaller count.
-      if ((front || tabsRef.current.otherInFront?.()) && next.count < before.count) return closeQueueNotice();
+      // With an Inbox tab in front, that tab alone tells what is new; an answer closes the notice instead of raising a smaller count.
+      if (front || tabsRef.current.otherInFront?.()) {
+        if (next.count < before.count) closeQueueNotice();
+        return;
+      }
       if (queueNotice.current && before.count !== next.count) show(false);
       return;
     }
@@ -769,13 +779,28 @@ export function useInboxNotifications(options: {
     }
   }, []);
 
-  const observe = useCallback((event: InboxEvent | null) => {
+  const flushRef = useRef<(list: ListModel) => void>(() => {});
+  const takeAway = useCallback((list: ListModel): boolean => {
+    const late = away.current!.take(list, (id) => messages.current.get(id)?.threadId).filter(({ key }) => !counted.current.has(key));
+    for (const { key } of late) counted.current.add(key);
+    pending.current.push(...late);
+    return late.length > 0;
+  }, []);
+  const observe = useCallback((event: InboxEvent | null, caughtUp: string | null = null) => {
     if (!event) return;
+    if (caughtUp) {
+      away.current!.hear(caughtUp, event);
+      clearTimeout(awayTimer.current);
+      awayTimer.current = setTimeout(() => {
+        if (lastList.current && takeAway(lastList.current)) flushRef.current(lastList.current);
+      }, AWAY_QUIET_MS + 50);
+    }
     if (event.kind === 'message' && event.message.author.kind === 'agent') {
       const message = event.message;
       const command = !queue.current && isInboxPermissionSession(event.message.author.session)
         ? inboxPermissionCommandLine(message.body, parseInboxQuestionBlocks(message.body)[0]?.prompt ?? '') : null;
       messages.current.set(message.id, { threadId: message.thread_id, author: message.author, command });
+      if (caughtUp) return;
       // Any new agent message, by its first line (a look, an archive or a catch-up's later line is not news), for the
       // sound. An agent's routine change line and the Inbox's own launch notes (a dialog answered Cancel, a session
       // file gone) are notes of what happened, not words to the person: never news. A failed turn's note is (it notifies).
@@ -798,7 +823,7 @@ export function useInboxNotifications(options: {
         pendingFailed.current.push({ messageId: message.id, key: failed });
         onFailedTurnRef.current?.();
       }
-    } else if (event.kind === 'question') {
+    } else if (event.kind === 'question' && !caughtUp) {
       const q = event.question;
       const id = `${q.message_id}/${q.key}`;
       // A new question is open at revision 0; a pick or a Send of an old one is not an item. What
@@ -905,6 +930,7 @@ export function useInboxNotifications(options: {
 
   const flush = useCallback(
     (list: ListModel) => {
+      lastList.current = list;
       const rowList = list.sections.flatMap((section) => section.threads);
       // Snoozed threads (approval "inbox-snooze") are in no section. They are known threads all the same, and
       // nothing notifies for them; what they asked rings when they come back, by the rule below.
@@ -918,6 +944,7 @@ export function useInboxNotifications(options: {
         return;
       }
       waitingList.current = null;
+      takeAway(list);
       const questions = pending.current;
       const fresh = pendingThreads.current;
       const failures = pendingFailed.current;
@@ -928,21 +955,22 @@ export function useInboxNotifications(options: {
       pendingNews.current = [];
       const back = returnedItems(rowList, snoozedSeen.current);
       snoozedSeen.current = snoozed;
-      // Agent messages in a thread that is not snoozed (nothing an agent writes rings a snoozed thread).
-      const heard = news.some((threadId) => !snoozed.has(threadId));
+      // Nothing an agent writes rings a snoozed thread, nor one that is still in the Done list after it.
+      const quiet = new Set([...snoozed, ...rowList.filter(inboxRowInDone).map((row) => row.thread_id)]);
+      const heard = news.some((threadId) => !quiet.has(threadId));
       if (questions.length === 0 && fresh.length === 0 && back.length === 0 && failures.length === 0 && !heard) return;
       // The threads these items landed in, newest last, with the agent that wrote.
       const threads = new Map<string, NotifyItem>();
       for (const item of back) threads.set(item.threadId, item);
       for (const threadId of fresh) {
-        if (snoozed.has(threadId)) continue;
+        if (quiet.has(threadId)) continue;
         const root = messages.current.get(threadId);
         if (root) threads.set(threadId, { threadId, author: root.author, asks: false, fresh: true, keys: [`thread:${threadId}`] });
       }
       // A failed turn notifies as a question does (never while its thread is open and visible, nothing while snoozed), in its own words.
       for (const { messageId, key } of failures) {
         const message = messages.current.get(messageId);
-        if (!message || snoozed.has(message.threadId)) continue;
+        if (!message || quiet.has(message.threadId)) continue;
         const before = threads.get(message.threadId);
         threads.delete(message.threadId);
         threads.set(message.threadId, {
@@ -956,7 +984,7 @@ export function useInboxNotifications(options: {
       }
       for (const { messageId, key } of questions) {
         const message = messages.current.get(messageId);
-        if (!message || snoozed.has(message.threadId)) continue;
+        if (!message || quiet.has(message.threadId)) continue;
         const before = threads.get(message.threadId);
         threads.delete(message.threadId);
         threads.set(message.threadId, {
@@ -985,7 +1013,7 @@ export function useInboxNotifications(options: {
       const asks = !queue.current && found.some((item) => item.asks && !seen.has(item));
       // Plain news: an agent message in a thread that asks nothing here (a reply or a failed turn's note).
       const newThread = found.some((item) => item.fresh && !item.asks);
-      const plain = found.some((item) => !item.asks && !item.fresh) || news.some((threadId) => !snoozed.has(threadId) && threads.get(threadId)?.asks !== true && threads.get(threadId)?.fresh !== true);
+      const plain = found.some((item) => !item.asks && !item.fresh) || news.some((threadId) => !quiet.has(threadId) && threads.get(threadId)?.asks !== true && threads.get(threadId)?.fresh !== true);
       // The sound does not depend on notifications (off, not allowed or blocked, it still rings); it hears every
       // agent message and rings by the person's choice. A plain reply raises no notice, so it ends here.
       const rang = asks || plain || newThread ? (soundRef.current.news?.({ asks, plain, fresh: newThread }) ?? RANG_FOR_NOTHING) : RANG_FOR_NOTHING;
@@ -1013,6 +1041,7 @@ export function useInboxNotifications(options: {
     },
     [raise],
   );
+  flushRef.current = flush;
   const settingsRead = options.settings !== null;
   useEffect(() => {
     if (settingsRead && waitingList.current) flush(waitingList.current);

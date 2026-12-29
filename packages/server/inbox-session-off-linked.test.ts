@@ -59,7 +59,7 @@ describe("a session on a linked computer: turned off, and a reply its Claude Cod
     writeFileSync(join(dir, "config.json"), "{}");
     return dir;
   };
-  const start = (dir: string) => startInboxServer({ dataDir: dir, binaryPath: null, phones: false, tailscale: scriptedTailscale() });
+  const start = (dir: string, port?: number) => startInboxServer({ dataDir: dir, ...(port ? { port } : {}), binaryPath: null, phones: false, tailscale: scriptedTailscale() });
   const at = (port: number) => `http://127.0.0.1:${port}`;
   const get = async (port: number, path: string) => (await (await fetch(`${at(port)}${path}`)).json()) as Json;
   const press = async (port: number, path: string, body: Json) => {
@@ -217,7 +217,10 @@ describe("a session on a linked computer: turned off, and a reply its Claude Cod
   test("a reply in the running turn on the other computer: the thread's computer is told, unless it is too old to keep that; the plugin hears which", async () => {
     const dataStudio = dataDir("studio-turn");
     let studio = await start(dataStudio);
-    const laptop = await start(dataDir("laptop-turn"));
+    const { port } = studio;
+    const dataLaptop = dataDir("laptop-turn");
+    let laptop = await start(dataLaptop);
+    let silent: ReturnType<typeof Bun.serve> | null = null;
     const marks = INBOX_LINKED_MARKS as unknown as string[];
     const was = [...marks];
     try {
@@ -237,10 +240,11 @@ describe("a session on a linked computer: turned off, and a reply its Claude Cod
         return { id, answer: (await (await bridge(laptop, INBOX_BRIDGE_EVENT_PATH, { session: "ses_turn", host: "claude-code", type: "into_turn", id })).json()) as Json };
       };
       const handed = (id: string) => studio.store.handover.holder(studio.store.message(id)!)?.session === "ses_turn";
-      await waitFor("Studio's marks on Laptop", async () => {
-        const read = (await get(laptop.port, "/api/inbox/machines")) as Json;
-        return (read.machines as Json[] | undefined)?.some((one) => (one.marks as string[] | undefined)?.includes("into-turn"));
-      }, 20_000);
+      const marksRead = () => waitFor("each one's marks on the other", async () => {
+        const read = await Promise.all([studio.port, laptop.port].map(async (one) => ((await get(one, "/api/inbox/machines")).machines ?? []) as Json[]));
+        return read.every((machines) => machines.length === 2 && machines.every((one) => one.state !== "offline" && (one.marks as string[] | undefined)?.includes("into-turn")));
+      }, 60_000);
+      await marksRead();
       const told = await intoTurn("Make it coffee.");
       expect(told.answer).toEqual({ ok: true, handed: true });
       await waitFor("in the turn on Studio", async () => handed(told.id), 20_000);
@@ -263,16 +267,79 @@ describe("a session on a linked computer: turned off, and a reply its Claude Cod
       expect((await intoTurn("Make it cocoa.")).answer).toEqual({ ok: true, handed: false });
 
       // Studio's Inbox restarts while the turn goes on.
+      marks.splice(0, marks.length, ...was);
       studio.stop();
-      studio = await start(dataStudio);
+      studio = await start(dataStudio, port);
       expect(handed(told.id)).toBe(true);
       expect(await takeBack(told.id)).toBe(409);
+
+      // Its Claude Code is killed with the reply in the turn, and Laptop gives the claim up: not delivered on Studio, also after a restart there.
+      await marksRead();
+      const killed = await intoTurn("Make it cider.");
+      await waitFor("cider in the turn on Studio", async () => handed(killed.id), 20_000);
+      const claim = join(dataLaptop, "claude-code-mod", "ses_turn", "inbox", "claims", killed.id);
+      mkdirSync(claim, { recursive: true });
+      writeFileSync(join(claim, "reported"), "1");
+      const stuck = async () => ((await get(studio.port, `/api/inbox/threads/${asked.thread_id}/sessions?asker=ses_turn`)).asker as Json).stuck;
+      await waitFor("not delivered on Studio", async () => ((await stuck()) as string[] | undefined)?.includes(killed.id), 20_000);
+      expect(handed(killed.id)).toBe(false);
+      studio.stop();
+      studio = await start(dataStudio, port);
+      expect(await stuck()).toEqual([killed.id]);
+      await marksRead();
+      // A later one delivered: Studio's window is still given the one before it as not delivered.
+      const later = await intoTurn("Make it tea.");
+      await bridge(laptop, INBOX_BRIDGE_EVENT_PATH, { session: "ses_turn", host: "claude-code", type: "delivered", id: later.id });
+      await waitFor("the later one delivered on Studio", async () => !!studio.store.message(later.id)!.delivery, 20_000);
+      const shown = (await get(studio.port, `/api/inbox/threads/${asked.thread_id}`)).thread as Json;
+      expect((shown.messages as Json[]).filter((one) => one.stuck).map((one) => [one.id, one.stuck])).toEqual([[killed.id, ["ses_turn"]]]);
+      const row = ((await get(studio.port, "/api/inbox/threads")).sections as Json[]).flatMap((section) => section.threads as Json[]).find((one) => one.thread_id === asked.thread_id)!;
+      expect(row.delivery).toMatchObject({ state: "undelivered", reason: "stuck", message_id: killed.id });
+      expect(await takeBack(killed.id)).toBe(200);
+      expect(await stuck()).toBeUndefined();
+
+      // Given up again, then its resumed session on Laptop reads the thread, or answers that very message: not marked.
+      const client = new Client({ name: "inbox-stuck-read-linked-test", version: "1.0.0" });
+      await client.connect(new StreamableHTTPClientTransport(new URL(`${at(laptop.port)}/mcp`)));
+      clients.push(client);
+      const as = { agent_session: "ses_turn", agent_host: "claude-code", project_path: project };
+      const givenUp = async (words: string) => {
+        const { id } = await intoTurn(words);
+        const dir = join(dataLaptop, "claude-code-mod", "ses_turn", "inbox", "claims", id);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "reported"), "1");
+        await waitFor(`${words} not delivered on Studio`, async () => ((await stuck()) as string[] | undefined)?.includes(id), 20_000);
+        return id;
+      };
+      await givenUp("Make it sake.");
+      const readThere = await client.callTool({ name: "read_thread", arguments: { thread_id: asked.thread_id, agent_session: "ses_turn" } });
+      expect(JSON.stringify(readThere.content)).toContain("Make it sake.");
+      await waitFor("sake read there", async () => (await stuck()) === undefined, 20_000);
+      const ale = await givenUp("Make it ale.");
+      await client.callTool({ name: "send_message", arguments: { body: "Ale it is.", reply_to: ale, ...as } });
+      await waitFor("ale answered there", async () => (await stuck()) === undefined, 20_000);
+
+      // Laptop's Inbox restarts too, and Studio does not answer it yet: not known, asked again; then nobody could be told.
+      studio.stop();
+      laptop.stop();
+      silent = Bun.serve({ port, hostname: "127.0.0.1", idleTimeout: 0, fetch: () => new Promise<Response>(() => {}) });
+      laptop = await start(dataLaptop);
+      const again = () => bridge(laptop, INBOX_BRIDGE_EVENT_PATH, { session: "ses_turn", host: "claude-code", type: "into_turn", id: told.id });
+      expect((await again()).status).toBe(503);
+      let answer: Json | null = null;
+      await waitFor("an answer once the first try ended", async () => {
+        const response = await again();
+        if (response.ok) answer = (await response.json()) as Json;
+        return response.ok;
+      }, 45_000);
+      expect(answer).toEqual({ ok: true, handed: false });
     } finally {
       marks.splice(0, marks.length, ...was);
+      silent?.stop(true);
       studio.stop();
       laptop.stop();
     }
-  }, 120_000);
+  }, 240_000);
 
   /**
    * A window on `port`, reading its list as the real one does on `event: deliveries` (dispatchInboxFrame, then
