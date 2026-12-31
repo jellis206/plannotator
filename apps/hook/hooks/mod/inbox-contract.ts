@@ -428,7 +428,7 @@ export const INBOX_HELP_REVIEW_ONLY_LINE =
   "On this computer the person uses the Inbox for code review only: use it for a review they ask you for, and to answer them in a review's thread; anything else, ask in the chat."
 
 /** The one-time dialogs that offer a full-Inbox feature: never offered while code review only. */
-export const INBOX_FULL_INBOX_REVEALS: readonly string[] = ['list_default', 'board', 'routines', 'snooze', 'priority', 'personal_agents', 'bro']
+export const INBOX_FULL_INBOX_REVEALS: readonly string[] = ['list_default', 'inboxes', 'board', 'routines', 'snooze', 'priority', 'personal_agents', 'bro']
 
 /** The agent actions a full-Inbox feature adds (the Board's `card`, the Checklist's `steps`): not listed while code review only, whatever the feature's own switch says. */
 export const INBOX_FULL_INBOX_ACTIONS: readonly string[] = ['card', 'steps']
@@ -1051,12 +1051,13 @@ export const INBOX_AGENT_FIELD_DESCRIPTIONS: Readonly<Record<string, Readonly<Re
 
 /**
  * The fields that mean something else per action (`name`: rename_thread's new thread name, routine's few words the
- * person knows it by; `subject`: rename_thread's new subject, send_message's and submit_guide's for a new thread):
+ * person knows it by; `subject`: rename_thread's new subject, send_message's and submit_guide's for a new thread;
+ * `inbox`: a new thread's, a new card's):
  * the actions that say the same words share them, and each set of words follows its actions ("(rename_thread) …
  * (routine) …"). Where every action says the same, it reads as any field ("(send_message, submit_guide) …"). Every
  * other shared field is described once, from its first action.
  */
-export const INBOX_AGENT_FIELDS_PER_ACTION: readonly string[] = ['name', 'subject']
+export const INBOX_AGENT_FIELDS_PER_ACTION: readonly string[] = ['name', 'subject', 'inbox']
 
 /**
  * The one-line reminder a session that has `plannotator_inbox` gets once, at

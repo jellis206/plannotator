@@ -1962,6 +1962,18 @@
         "session": {
           "type": "string"
         },
+        "inboxes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "inboxes_kept": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "continues": {
           "type": "array",
           "items": {
@@ -3526,6 +3538,12 @@
         "session": {
           "type": "string"
         },
+        "inboxes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "host": {
           "type": "string"
         },
@@ -3866,6 +3884,9 @@
       "type": "object",
       "properties": {
         "id": {
+          "type": "string"
+        },
+        "inbox": {
           "type": "string"
         },
         "to": {
@@ -5478,6 +5499,12 @@
     "InboxListRow": {
       "type": "object",
       "properties": {
+        "inbox": {
+          "type": "string"
+        },
+        "moved": {
+          "type": "string"
+        },
         "plan_limit": {
           "$ref": "#/$defs/InboxPlanLimit"
         },
@@ -11790,6 +11817,33 @@
             "$ref": "#/$defs/ProjectFolder"
           }
         },
+        "inboxes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "colour": {
+                "type": "string"
+              },
+              "created_at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "colour",
+              "created_at"
+            ],
+            "additionalProperties": true
+          }
+        },
         "project": {
           "anyOf": [
             {
@@ -11903,6 +11957,13 @@
               },
               "updated_at": {
                 "type": "string"
+              },
+              "inbox": {
+                "type": "string"
+              },
+              "moved_in": {
+                "type": "boolean",
+                "const": true
               },
               "deleted_at": {
                 "anyOf": [
