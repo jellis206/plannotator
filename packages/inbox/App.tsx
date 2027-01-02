@@ -220,7 +220,7 @@ import { snoozeWrites } from './snoozeWrites';
 import { bringsBack } from './broughtBack';
 import { agentWrites, type AgentDeleteAsk } from './agentWrites';
 import { archiveWrites } from './archiveWrites'; import { doneWrites } from './doneWrites';
-import { archiveLeave, keepLeft, leftOnBack } from './archiveLeave';
+import { archiveLeave, keepLeft, keepMoved, leftOnBack, type RowMove } from './archiveLeave';
 import { paneCount } from './panes/layoutModel';
 import { settingsHolds, settingsReadAtLoad, settingsTaken, takeSettingsAtLoad, useFirstRows } from './settingsAtLoad';
 import { restartInbox } from './restartInbox';
@@ -330,7 +330,7 @@ import { closeByPerson, closeInPlace, closeLayer, closeTo, covering, listCovered
 export { THREAD_READ_RETRY_MS, THREAD_READ_TIMEOUT_MS } from './app/constants';
 // The document UI's settings for the window, before the first render.
 import './configureUI';
-import { InboxEmpty } from './inboxes/InboxHead'; import { useRowsHere, useShownInbox } from './inboxes/useInboxes';
+import { InboxEmpty } from './inboxes/InboxHead'; import { switchInboxKeys } from './inboxes/switchKeys'; import { useRowsHere, useShownInbox } from './inboxes/useInboxes';
 
 function Inbox() {
   const [route, setRoute] = useState<Route>(() => {
@@ -396,8 +396,8 @@ function Inbox() {
   /** The list on screen: held until the person acts (the "N new" notice). */
   const [shown, setShownState] = useState<InboxListSection[] | null>(null);
   // Rows archived here stay out of it until the list read after the write lands (archiveLeave.ts).
-  const [leaving] = useState(() => new Set<string>());
-  const setShown = useCallback<Dispatch<SetStateAction<InboxListSection[] | null>>>((next) => setShownState((current) => keepLeft(typeof next === 'function' ? next(current) : next, leaving)), [leaving]);
+  const [leaving] = useState(() => new Set<string>()), [moved] = useState(() => new Map<string, RowMove>());
+  const setShown = useCallback<Dispatch<SetStateAction<InboxListSection[] | null>>>((next) => setShownState((current) => keepMoved(keepLeft(typeof next === 'function' ? next(current) : next, leaving), moved)), [leaving, moved]);
   const shownRef = useRef(shown);
   shownRef.current = shown;
   /**
@@ -2814,7 +2814,7 @@ function Inbox() {
   const { setPriority } = priorityWrites({ showError, showToast, afterWrite, say, sortPriority });
   const closeOpenThread = () => (fromCard ? backToCard() : close({ ...routeRef.current, thread: null, file: null }));
   // Every archive made here: its rows leave the list at once, and the open thread closes (archiveLeave.ts).
-  const archiveLeaves = archiveLeave({ shownRef, setShown, armSlide, leaving, routeRef, closeThread: closeOpenThread, panesBeside: () => routeRef.current.page === 'inbox' && paneCount(windowPanes.layout) > 1 });
+  const archiveLeaves = archiveLeave({ shownRef, setShown, armSlide, leaving, moved, routeRef, closeThread: closeOpenThread, panesBeside: () => routeRef.current.page === 'inbox' && paneCount(windowPanes.layout) > 1 });
   const { moveDone } = doneWrites({ rowOf, shownRef, latestRef, putLatest: confirmed.put, setShown, armSlide, rowWrites, leave: archiveLeaves, afterWrite, showError, showToast, say }), { archive } = archiveWrites({ rowOf, shownRef, routeRef, rowWrites, leave: archiveLeaves, afterWrite, showError, showToast, dismissToast, say, restoreSnooze });
   const bulk = useBulkWrites({ rowOf, rowWrites, setShown, shownRef, latestRef, putLatest: confirmed.put, routeRef, listCovered, armSlide, afterWrite, showToast, say, warnSetAside, restoreSnooze, sortPriority, leave: archiveLeaves, closeThread: closeOpenThread, openThread: (thread) => go({ page: 'inbox', project: null, thread }), outbox }, machines);
 
@@ -3211,7 +3211,7 @@ function Inbox() {
         compose: () => openCompose({}),
       }),
       // Shift+R (approval "inbox-refresh-key"): what the page's own refresh does (keyboard/appKeys.ts has its gate).
-      ...refreshKey(() => ({ page: routeRef.current.page, run: refreshRef.current })),
+      ...refreshKey(() => ({ page: routeRef.current.page, run: refreshRef.current })), ...switchInboxKeys(appKeyAllowed),
     },
   });
 

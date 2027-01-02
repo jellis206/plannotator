@@ -75,6 +75,7 @@ import { formatInboxAppHeader } from "@plannotator/core/inbox-door-version";
 import { APP_HEADER, APP_UPGRADE, appBelowFloor, parseAppHeader, type DoorDeviceApp } from "./inbox-door-version";
 import { INBOX_SNOOZE_HELD } from "./inbox-snooze";
 import { commandTimeRefusal, NOT_AFTER_HEADER } from "./inbox-not-after";
+import type { InboxPhoneLinked, PhoneAsk } from "./inbox-phone-linked";
 import { createInboxLan, LanUnavailableError } from "./inbox-lan";
 import {
   PAIRING_CHECKS_DEADLINE_MS,
@@ -86,6 +87,7 @@ import {
   type PairingTailscaleRunner,
 } from "./inbox-pairing-checks";
 import { syncSection } from "./inbox-perf";
+import { INBOXES_DOOR_ROUTES } from "./inbox-inboxes";
 import { SUPER_DOOR_ROUTES } from "./inbox-super-door";
 import { isSameOriginOrNoOrigin } from "@plannotator/shared/request-origin";
 import { enableTailscaleServe, runTailscaleStepsAsync, TailscaleServeError, takeDownOwnServeMapping, takeDownOwnServeSteps, type TakeDownAnswer } from "./tailscale-serve";
@@ -264,6 +266,7 @@ const ALLOWLIST: readonly DoorRoute[] = [
   { method: "GET", route: /^health$/, window: () => "/api/inbox/health" },
   { method: "GET", route: /^threads$/, window: () => "/api/inbox/threads" },
   { method: "GET", route: /^projects$/, window: () => "/api/inbox/projects" },
+  { method: "GET", route: /^reactions$/, window: () => "/api/inbox/reactions" },
   // What's new (public release notes, read only): the release list, a release's notes and their saved images, so a
   // phone reads them as the window does (owner ruling 2026-11-11: one person, the same app on every device).
   { method: "GET", route: /^whats-new$/, window: () => "/api/inbox/whats-new" },
@@ -311,9 +314,9 @@ const ALLOWLIST: readonly DoorRoute[] = [
   { method: "POST", route: /^threads\/([^/]+)\/agent-done$/, window: (m) => `/api/inbox/threads/${m[1]}/agent-done` },
   // An agent's face or given name (approval "inbox-linked-marks"): a linked machine's window sets them for this Inbox's agents.
   { method: "POST", route: /^agent-faces$/, window: () => "/api/inbox/agent-faces", machineOnly: true },
-  // A thread's tags, and a tag's rename, delete and Undo (approval "inbox-thread-tags"): a linked machine's window
-  // tags this Inbox's threads by a tag's name and changes the tag of that name here. Phones do not take tags.
-  { method: "POST", route: /^threads\/([^/]+)\/tags$/, window: (m) => `/api/inbox/threads/${m[1]}/tags`, machineOnly: true },
+  // A thread's tags (approval "inbox-thread-tags"; a phone's since contract 7.71), put on and taken off by tag or name. A
+  // tag's rename, delete and Undo: a linked machine's window only, for the tag of that name here.
+  { method: "POST", route: /^threads\/([^/]+)\/tags$/, window: (m) => `/api/inbox/threads/${m[1]}/tags` },
   { method: "POST", route: /^initiatives\/([^/]+)$/, window: (m) => `/api/inbox/initiatives/${m[1]}`, machineOnly: true },
   // A project's tags (project-tags.ts, mark `project-tags`): a linked machine's window tags this Inbox's projects by a
   // tag's name, as it tags its threads. Phones do not take them.
@@ -426,8 +429,7 @@ const ALLOWLIST: readonly DoorRoute[] = [
   // the draft is one on every window of both machines. A phone writes none (7.62): the unknown-route 404, as before.
   // Draft text: never in the command log. A save replayed under its key is answered by the store (`last_key`); a
   // Discard always names the version it throws away (`base`), so a replay never deletes words typed after it.
-  // Threads and cards of this Inbox moved to another of the person's Inboxes, or that undone (mark `inboxes`), from a linked machine's window.
-  { method: "POST", route: /^threads\/inbox$/, window: () => "/api/inbox/threads/inbox", machineOnly: true },
+  ...INBOXES_DOOR_ROUTES,
   // An agent of this Inbox put in one of the person's Inboxes, or taken out (mark `inboxes`), from a linked machine's window.
   { method: "POST", route: /^agents\/inboxes$/, window: () => "/api/inbox/agents/inboxes", machineOnly: true },
   { method: "POST", route: /^threads\/([^/]+)\/draft$/, window: (m) => `/api/inbox/threads/${m[1]}/draft`, machineOnly: true, carries: "draft" },
@@ -659,9 +661,9 @@ const DOOR_OWN_ROUTES = [
 
 /**
  * What a route needs from this Inbox to be answered: linked machines, Update from another machine, or a switch that is
- * on here (`spaces`). Not met: the route is not there (unknown-route 404, not in `health.door.routes`).
+ * on here (`spaces`, `inboxes`). Not met: the route is not there (unknown-route 404, not in `health.door.routes`).
  */
-type DoorOwnNeeds = "machines" | "machine_update" | "spaces" | "accounts" | "super";
+type DoorOwnNeeds = "machines" | "machine_update" | "spaces" | "accounts" | "super" | "inboxes";
 type DoorOwnRoute = (typeof DOOR_OWN_ROUTES)[number];
 /** A linked machine's own routes by name (`POST link-back`). */
 type OwnName<R> = R extends { method: infer M extends string; route: infer P extends string } ? `${M} ${P}` : never;
@@ -916,6 +918,8 @@ export interface InboxDevicesContext {
   phones?: boolean;
   /** Linked machines (inbox-machines.ts): the two door routes only a machine calls. Bound after both exist. */
   machines?: () => InboxDoorMachines | null;
+  /** A paired phone's requests that name what lives on a linked computer. */
+  phoneLinked?: () => InboxPhoneLinked | null;
   /** A door write's note (`DoorRoute.note`), once its write applied: the device that sent it, the note as sent, the write. */
   noted?: (device: InboxDevice, note: unknown, written: Record<string, unknown>) => void;
   /** A linked machine's agents' reads of this Inbox's threads and their files (inbox-far-read.ts). */
@@ -938,7 +942,7 @@ export interface InboxDevicesContext {
     swarm?: (machine: string, body: Record<string, unknown>) => unknown;
   };
   /** Several Inboxes across linked computers (inbox-several-linked.ts). */
-  inboxes?: { take: (machine: string, set: unknown) => void; followed: (body: Record<string, unknown>) => unknown };
+  inboxes?: { on: () => boolean; take: (machine: string, set: unknown) => void; followed: (body: Record<string, unknown>) => unknown };
   /** A linked machine's Update (inbox-updates.ts). */
   machineUpdate?: { read: () => unknown; start: () => Promise<{ outcome: string }> };
   /** Whether the experimental switch `spaces` is on here: off, its door routes are not there. */
@@ -1457,8 +1461,10 @@ export function createInboxDevices(context: InboxDevicesContext) {
     signal: AbortSignal,
     raw = false,
     replay = false,
+    method = req.method,
+    more: Record<string, string> = {},
   ): Promise<Response> => {
-    const headers = new Headers({ Accept: "application/json" });
+    const headers = new Headers({ Accept: "application/json", ...more });
     if (raw) {
       // A file's bytes (an upload, a drawing): its type and length as the phone sent them, so the window's own 413 check runs first.
       headers.set("Content-Type", req.headers.get("content-type") ?? "application/octet-stream");
@@ -1467,12 +1473,8 @@ export function createInboxDevices(context: InboxDevicesContext) {
     } else if (body !== null) headers.set("Content-Type", "application/json");
     const lastEventId = req.headers.get("last-event-id");
     if (lastEventId) headers.set("Last-Event-ID", lastEventId);
-    // Of the phone's own headers the door forwards exactly three, and the
-    // window's answer comes back unchanged: If-None-Match, the image routes'
-    // validator (attachments/<id>/image, messages/<id>/image: a phone that
-    // cached the bytes revalidates and gets the window's 304); and a GET's
-    // Range and If-Range, a player's byte range (the `video` and `download`
-    // routes answer 206 with Content-Range, Accept-Ranges and ETag).
+    // Of the phone's own headers the door forwards exactly three, and the window's answer comes back unchanged:
+    // If-None-Match (a phone that cached an image revalidates), and a GET's Range and If-Range (a player's byte range).
     const ifNoneMatch = req.headers.get("if-none-match");
     if (ifNoneMatch) headers.set("If-None-Match", ifNoneMatch);
     if (req.method === "GET") {
@@ -1489,12 +1491,19 @@ export function createInboxDevices(context: InboxDevicesContext) {
       place: device.platform === MACHINE_PLATFORM ? inboxSentFromPlaceOf(req.headers.get(INBOX_SENT_FROM_HEADER)) : null,
       ...(replay ? { replay: true } : {}),
     };
-    return context.dispatch(new Request(`http://127.0.0.1:${context.port()}${windowPath}${search}`, { method: req.method, headers, body, signal }), from);
+    return context.dispatch(new Request(`http://127.0.0.1:${context.port()}${windowPath}${search}`, { method, headers, body, signal }), from);
+  };
+
+  /** A phone's way to a linked computer's threads (inbox-phone-linked.ts); null for a linked computer's own request, which never goes on. */
+  const phoneLinked = (device: InboxDevice) => (device.platform === MACHINE_PLATFORM ? null : (context.phoneLinked?.() ?? null));
+  const asPhone = (req: Request, device: InboxDevice): PhoneAsk => {
+    const until = req.headers.get(NOT_AFTER_HEADER);
+    return (path, search, body = null, more = {}) => toWindow(req, device, path, search, body, req.signal, false, false, body === null ? "GET" : "POST", until ? { ...more, [NOT_AFTER_HEADER]: until } : more);
   };
 
   /** A POST through the door: answered once per device and key, then replayed. */
-  /** A POST through the door: answered once per device and key, then replayed. */
   const command = async (req: Request, device: InboxDevice, url: URL, windowPath: string, entry: DoorRoute): Promise<Response> => {
+    const linked = phoneLinked(device), route = url.pathname.slice(DOOR_PREFIX.length);
     const doorPath = url.pathname;
     const raw = entry.raw ?? null;
     // A raw body (a file): the key in the query, which rides on whole; the body streams through, counted.
@@ -1515,8 +1524,9 @@ export function createInboxDevices(context: InboxDevicesContext) {
       if (missing) return finish(missing);
       const key = url.searchParams.get("idempotency_key")!;
       return claim(req, device, doorPath, key, entry, finish, async () => {
-        const response = await toWindow(req, device, windowPath, url.search, metered?.stream ?? null, req.signal, true);
-        const answer = await response.text();
+        const there = linked?.fileRoute(route, url);
+        const response = await toWindow(req, device, there?.path ?? windowPath, there?.search ?? url.search, metered?.stream ?? null, req.signal, true);
+        const answer = there ? there.told(await response.text()) : await response.text();
         // Past the bound: the door's own refusal (nothing kept, nothing recorded), whatever the window made of the cut stream.
         if (metered?.over()) return { response: withClose(tooLarge()), record: false };
         return { response: await finish(new Response(answer, { status: response.status, headers: response.headers })), answer, status: response.status, record: true };
@@ -1551,13 +1561,14 @@ export function createInboxDevices(context: InboxDevicesContext) {
       text = JSON.stringify(rest);
     }
     return claim(req, device, doorPath, key, entry, async (response) => response, async (replay) => {
-      const response = await toWindow(req, device, windowPath, device.platform === MACHINE_PLATFORM ? (entry.fromMachine ?? "") : "", text, req.signal, false, replay);
+      const here = (part?: Record<string, unknown>) => toWindow(req, device, windowPath, device.platform === MACHINE_PLATFORM ? (entry.fromMachine ?? "") : "", part ? JSON.stringify(part) : text, req.signal, false, replay);
+      const { response, record } = linked ? await linked.write(route, url, fields, device.reads_linked === true, here, asPhone(req, device), req.headers.get(NOT_AFTER_HEADER), device.id) : { response: await here(), record: true };
       if (note !== undefined && response.ok) context.noted?.(device, note, JSON.parse(text) as Record<string, unknown>);
       // A route that takes only some fields answers only those: the settings route's answer says every setting.
       const answer = entry.only && response.ok ? JSON.stringify(onlyFields(await response.json().catch(() => ({})), entry.only)) : await response.text();
       const headers = new Headers(response.headers);
       headers.delete("content-length");
-      return { response: new Response(answer, { status: response.status, headers }), answer, status: response.status, record: true };
+      return { response: new Response(answer, { status: response.status, headers }), answer, status: response.status, record };
     });
   };
 
@@ -1597,9 +1608,10 @@ export function createInboxDevices(context: InboxDevicesContext) {
       return finish(json(seen.body, seen.status, { "Idempotent-Replayed": "true" }));
     }
     // A "now" write the app queued (section 4, "not_after"), by the door or the relay: a key already answered replays
-    // its answer above, whatever the time; a first arrival past its time is refused, never applied, and not kept.
+    // its answer above, whatever the time; a first arrival past its time is refused, never applied, and not kept. One
+    // that already went to a linked computer asks it under the same key (`went`), and that one says which it was.
     const late = commandTimeRefusal(req.headers.get(NOT_AFTER_HEADER) ?? undefined, now().getTime());
-    if (late) return finish(json(late.body, late.status));
+    if (late && !phoneLinked(device)?.went(doorPath.slice(DOOR_PREFIX.length), key, device.id)) return finish(json(late.body, late.status));
     const run = (async () => {
       const result = await apply(false);
       if (carries !== "draft" && result.record && result.status !== undefined && result.status < 500 && result.status !== 429) {
@@ -1644,6 +1656,7 @@ export function createInboxDevices(context: InboxDevicesContext) {
   const hasOwn = (needs: DoorOwnNeeds): boolean =>
     needs === "machines"
       ? (context.machines?.() ?? null) !== null
+      : needs === "inboxes" ? context.inboxes?.on() === true
       : needs === "spaces"
         ? context.spacesOn?.() === true
         : needs === "super"
@@ -1753,7 +1766,7 @@ export function createInboxDevices(context: InboxDevicesContext) {
   };
 
   /** `health.door` for a caller's platform, as this Inbox answers now. */
-  const doorReach = (platform: string) => doorReachOf(platform, hasOwn);
+  const doorReach = (platform: string) => ({ ...doorReachOf(platform, hasOwn), ...(platform !== MACHINE_PLATFORM && context.phoneLinked ? { linked_threads: 1 as const } : {}) });
 
   /**
    * One request from a known, live device: its own revoke, or an allowlisted route handed to the window. `here`: it
@@ -1789,7 +1802,10 @@ export function createInboxDevices(context: InboxDevicesContext) {
       const { entry, windowPath } = door;
       if (req.method === "POST" && entry.live) return await toWindow(req, device, windowPath, "", await req.text(), req.signal);
       if (req.method === "POST") return await command(req, device, url, windowPath, entry);
-      if (route !== "events") return await toWindow(req, device, windowPath, url.search, null, req.signal);
+      const linked = phoneLinked(device);
+      if (linked && !device.reads_linked && url.searchParams.get("machines") === "1") devices.readsLinked(device.id, at);
+      const here = () => toWindow(req, device, windowPath, url.search, null, req.signal);
+      if (route !== "events") return await (linked ? linked.read(route, url, device.reads_linked === true, here, asPhone(req, device)) : here());
       // The event stream lives until the phone leaves or is removed.
       const stream = new AbortController();
       req.signal.addEventListener("abort", () => stream.abort());
@@ -1848,18 +1864,12 @@ export function createInboxDevices(context: InboxDevicesContext) {
   };
 
   /**
-   * A command that came up through the relay (contract section 4), applied
-   * in-process as the device whose key opened it: the same revocation check,
-   * allowlist and idempotency log as a request at the door, so a command the
-   * relay replays writes nothing again. Four door routes are not carried:
-   * `pair` (pairing through the relay is not in v1), `events` (the down
-   * items are the relay's stream; an endless answer cannot be one result),
-   * and the raw-body `uploads` and `markups` (`413 relay_upload_unavailable`).
-   * A sealed command carries no headers in v1, so no Range reaches the
-   * window from here: `attachments/:id/video` and `download` answer the whole
-   * file (`200`), which the relay carries when it fits one frame and answers
-   * `413 result_too_large` otherwise, without reading it (inbox-relay.ts).
-   * A phone plays a video over the Wi-Fi or the tailnet; relay ranges are v1.1.
+   * A command that came up through the relay (contract section 4), applied in-process as the device whose key opened it: the same revocation check, allowlist and
+   * idempotency log as a request at the door, so a command the relay replays writes nothing again. Four door routes are not carried: `pair` (pairing through the relay
+   * is not in v1), `events` (the down items are the relay's stream; an endless answer cannot be one result), and the raw-body `uploads` and `markups` (`413
+   * relay_upload_unavailable`). A sealed command carries no headers in v1, so no Range reaches the window from here: `attachments/:id/video` and `download` answer the
+   * whole file (`200`), which the relay carries when it fits one frame and answers `413 result_too_large` otherwise, without reading it (inbox-relay.ts). A phone
+   * plays a video over the Wi-Fi or the tailnet; relay ranges are v1.1.
    */
   const asDevice = async (deviceId: string, input: { method: string; path: string; body?: unknown; app?: unknown; not_after?: unknown }): Promise<Response> => {
     try {
@@ -1904,11 +1914,9 @@ export function createInboxDevices(context: InboxDevicesContext) {
 
   // ── The tailnet (contract sections 1 and 2) ──
   //
-  // `tailscale serve` passes the client's own Host header through, so a Host
-  // check cannot tell a tailnet peer from this machine. While the switch is
-  // on, the Inbox runs a second loopback listener that serves the door and
-  // nothing else, and the tailnet mapping points at it, never at the window's
-  // port: the socket keeps tailnet requests on the door.
+  // `tailscale serve` passes the client's own Host header through, so a Host check cannot tell a tailnet peer from this machine. While the switch is on, the Inbox runs
+  // a second loopback listener that serves the door and nothing else, and the tailnet mapping points at it, never at the window's port: the socket keeps tailnet
+  // requests on the door.
 
   let doorServer: ReturnType<typeof Bun.serve> | null = null;
 
@@ -2221,14 +2229,10 @@ export function createInboxDevices(context: InboxDevicesContext) {
   };
 
   /**
-   * At start: the switch was on, so point the mapping at a fresh door
-   * listener before anything else uses it. If that fails, a mapping the last
-   * run left (a crash, kill -9) is taken down, so it never points at a dead
-   * port for longer than this start. With Phones off, no machine linked and
-   * no refusal owed, the tailnet is not this Inbox's business: `tailscale`
-   * never runs (a leftover waits for a link, Phones, or `uninstall --purge`),
-   * except for a door kept for a refusal whose limit passed while the Inbox
-   * was down (`settleLapsedRefusals`).
+   * At start: the switch was on, so point the mapping at a fresh door listener before anything else uses it. If that fails, a mapping the last run left (a
+   * crash, kill -9) is taken down, so it never points at a dead port for longer than this start. With Phones off, no machine linked and no refusal owed, the
+   * tailnet is not this Inbox's business: `tailscale` never runs (a leftover waits for a link, Phones, or `uninstall --purge`), except for a door kept for a
+   * refusal whose limit passed while the Inbox was down (`settleLapsedRefusals`).
    */
   const startTailnet = () => {
     doorStopped = false;
@@ -2371,13 +2375,9 @@ export function createInboxDevices(context: InboxDevicesContext) {
   };
 
   /**
-   * A clean stop (quit, the stop route, a restart to update, which runs this
-   * before it starts the new binary) takes the mapping and the door listener
-   * down, so nothing is published while the Inbox is stopped. The switch stays
-   * on in inbox.json, and the record keeps the port, so the next start
-   * publishes the same address; a take-down that failed here leaves the
-   * record saying the mapping may exist, so the next start or
-   * `uninstall --purge` does it.
+   * A clean stop (quit, the stop route, a restart to update, which runs this before it starts the new binary) takes the mapping and the door listener down, so
+   * nothing is published while the Inbox is stopped. The switch stays on in inbox.json, and the record keeps the port, so the next start publishes the same
+   * address; a take-down that failed here leaves the record saying the mapping may exist, so the next start or `uninstall --purge` does it.
    */
   const stopTailnet = () => {
     doorStopped = true;

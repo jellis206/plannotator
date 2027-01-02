@@ -12,10 +12,12 @@ import { ContextMarkdown } from '../components/ContextMarkdown';
 import { AuthorMark, Icon } from '../icons';
 import { whenTime } from '../format';
 import { Tip } from '../components/Tip';
+import { followEnd, type EndFollow } from '../followEnd';
 import { GhostGlyph } from './GhostGlyph';
 import { GhostBox } from './GhostBox';
 import { swarmApi, type SwarmRead } from './swarmApi';
 import { ghostFromWords, ghostToWords } from './swarmModel';
+import { useThreadReadAt } from '../data/queries/threadCopy';
 import { useCoversStrip } from '../shell/WindowStrip';
 
 /** The thread's own way of opening a file: its viewer, its large pictures, its tiles' ⋯. */
@@ -56,31 +58,40 @@ export function GhostPane({
   onClose: () => void;
 }) {
   useCoversStrip(full);
-  const [read, setRead] = useState<SwarmRead | null>(null);
+  const [read, setRead] = useState<(SwarmRead & { turn: number }) | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const sectionRef = useRef<HTMLElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
 
-  // Read on open and whenever the thread's swarm changed (a member's words, its state; the stream reads the thread
-  // again for each). New words while it is open are seen at once: the Ghost button's count stays at none.
+  /** An older answer never replaces a newer one: a ghost thread only grows, and of two as long the one asked for later stays. */
+  const take = (answer: SwarmRead, turn: number) => {
+    setRead((held) => (held && (answer.ghost.length < held.ghost.length || (answer.ghost.length === held.ghost.length && turn < held.turn)) ? held : { ...answer, turn }));
+    setFailed(null);
+  };
+
+  // Read on open and for each read of the thread that lands (its swarm's every record has the stream read it again), one
+  // that says the same as before too: words can come as the last ones are marked seen, here or in another window. New
+  // words are seen at once: the Ghost button's count stays at none.
   const key = JSON.stringify(swarm);
+  const unread = (swarm.ghost_unread ?? 0) > 0;
+  const landed = useThreadReadAt(threadId);
+  const turns = useRef(0);
+  /** `seen` did not clear the count (that computer's clock went back): only read then, since `seen` has the thread read again. */
+  const stuck = useRef(false);
   useEffect(() => {
-    let live = true;
-    const unread = swarm.ghost_unread ?? 0;
-    (unread > 0 ? swarmApi.seen(threadId) : swarmApi.read(threadId)).then(
+    if (!unread) stuck.current = false;
+    const mark = unread && !stuck.current;
+    const turn = ++turns.current;
+    (mark ? swarmApi.seen(threadId) : swarmApi.read(threadId)).then(
       (answer) => {
-        if (!live) return;
-        setRead(answer);
-        setFailed(null);
+        if (mark) stuck.current = (answer.swarm?.ghost_unread ?? 0) > 0;
+        take(answer, turn);
       },
-      (cause: unknown) => live && setFailed(cause instanceof Error ? cause.message : String(cause)),
+      (cause: unknown) => setFailed(cause instanceof Error ? cause.message : String(cause)),
     );
-    return () => {
-      live = false;
-    };
     // `key` is the swarm as the thread read last said it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [threadId, key]);
+  }, [threadId, key, landed]);
 
   useEffect(() => {
     sectionRef.current?.focus({ preventScroll: true });
@@ -97,23 +108,16 @@ export function GhostPane({
   }, [onClose]);
 
   const ghost = read?.ghost ?? [];
-  // The newest words in view, as a thread opens at its end.
+  // It opens at its newest words and follows them as the open thread does after a Send (followEnd.ts).
+  const follow = useRef<EndFollow | null>(null);
   useLayoutEffect(() => {
     const body = bodyRef.current;
-    if (body) body.scrollTop = body.scrollHeight;
-  }, [ghost.length]);
-
-  // Its newest words stay in view as the box under them grows (a line, a file), unless the person scrolled up.
-  const atEnd = useRef(true);
-  useEffect(() => {
-    const body = bodyRef.current;
-    if (!body || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(() => {
-      if (atEnd.current) body.scrollTop = body.scrollHeight;
-    });
-    observer.observe(body);
-    return () => observer.disconnect();
-  }, []);
+    if (!body) return;
+    const own = followEnd(body);
+    follow.current = own;
+    own.start();
+    return () => own.dispose();
+  }, [threadId]);
 
   // Beside the thread, the list column steps aside (swarm.css): `.pn-inbox` holds `data-ib-ghost-beside` while it is,
   // an attribute in place of a `:has()` on the window's root (packages/inbox/pageMarks.ts says why).
@@ -156,7 +160,7 @@ export function GhostPane({
           </Tip>
         )}
       </div>
-      <div ref={bodyRef} className="ib-ghost-body" onScroll={({ currentTarget: body }) => (atEnd.current = body.scrollHeight - body.scrollTop - body.clientHeight < 24)} data-ghost-body="">
+      <div ref={bodyRef} className="ib-ghost-body" data-ghost-body="">
         {failed && !read && (
           <p className="ib-ghost-err" role="alert">
             {failed}
@@ -174,7 +178,7 @@ export function GhostPane({
         ))}
       </div>
       {on ? (
-        <GhostBox key={threadId} threadId={threadId} phone={phone} onSaid={setRead} />
+        <GhostBox key={threadId} threadId={threadId} phone={phone} onSend={() => follow.current?.start()} onSaid={(answer) => take(answer, 0)} />
       ) : (
         <p className="ib-ghost-offline" data-ghost-off="">
           The swarm is off: nothing is sent from here.

@@ -43,8 +43,9 @@ export const ROOTS: Record<string, string[]> = {
   'scripts/mobile/door-shapes.ts': [
     'DoorError', 'DoorPairRequest', 'DoorPairAnswer', 'DoorRevokeAnswer', 'DoorHelloFrame', 'DoorRecordFrame', 'DoorSeenBody',
     'DoorPicksBody', 'DoorPicksAnswer', 'DoorReplyBody',
+    'DoorMoveBody', 'DoorMoveAnswer', 'DoorInboxMakeBody', 'DoorInboxChangeBody', 'DoorInboxOrderBody', 'DoorInboxesAnswer', 'DoorLinkedMachine', 'DoorWaitingAnswer',
     'DoorResolveBody', 'DoorKeyBody', 'DoorMarkUnreadAnswer', 'DoorPinBody', 'DoorPinsBody',
-    'DoorSnoozeBody', 'DoorSnoozeAnswer', 'DoorPriorityBody', 'DoorPriorityAnswer', 'DoorThreadDraftAnswer', 'DoorThreadAttachmentsAnswer', 'DoorAnnotationBody', 'DoorAnnotationAnswer', 'DoorAnnotationRemoveBody', 'DoorMarkupAnswer', 'DoorSessionsAnswer', 'DoorThreadSessionsAnswer', 'DoorComposeBody', 'DoorComposeAnswer', 'DoorUploadAnswer', 'DoorAckBody', 'DoorAckAnswer', 'DoorTakeBackAnswer', 'DoorTaggableAnswer',
+    'DoorSnoozeBody', 'DoorSnoozeAnswer', 'DoorPriorityBody', 'DoorPriorityAnswer', 'DoorThreadTagsBody', 'DoorThreadTagsAnswer', 'DoorReactionsAnswer', 'DoorThreadDraftAnswer', 'DoorThreadAttachmentsAnswer', 'DoorAnnotationBody', 'DoorAnnotationAnswer', 'DoorAnnotationRemoveBody', 'DoorMarkupAnswer', 'DoorSessionsAnswer', 'DoorThreadSessionsAnswer', 'DoorComposeBody', 'DoorComposeAnswer', 'DoorUploadAnswer', 'DoorAckBody', 'DoorAckAnswer', 'DoorTakeBackAnswer', 'DoorTaggableAnswer',
   ],
 };
 

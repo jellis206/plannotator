@@ -5,6 +5,7 @@
  */
 import type { ShortcutScopeDefinition } from '@plannotator/ui/shortcuts';
 import type { OpenReviewKeys } from './review';
+import { shownInbox } from '../inboxes/current';
 import { inboxAppShortcuts, inboxArtifactsShortcuts, inboxBoardShortcuts, inboxDecisionShortcuts, inboxFileViewerShortcuts, inboxListShortcuts, inboxListPickShortcuts, inboxPrBoardShortcuts, inboxSearchShortcuts, inboxThreadShortcuts, inboxTileShortcuts } from './index';
 
 export type Ref = { scope: ShortcutScopeDefinition<any>; action: string; only?: number };
@@ -18,6 +19,8 @@ export interface MapRow {
   also?: Ref[];
   /** The keys are a range's ends: 1–9. */
   range?: true;
+  /** Only while this holds. */
+  when?: () => boolean;
 }
 
 export interface MapGroup {
@@ -27,7 +30,8 @@ export interface MapGroup {
   review?: true;
 }
 
-const app = (action: string): Ref => ({ scope: inboxAppShortcuts, action });
+const severalInboxes = () => shownInbox() !== null;
+const app = (action: string, only?: number): Ref => ({ scope: inboxAppShortcuts, action, only });
 const list = (action: string): Ref => ({ scope: inboxListShortcuts, action });
 const thread = (action: string): Ref => ({ scope: inboxThreadShortcuts, action });
 const file = (action: string, only?: number): Ref => ({ scope: inboxFileViewerShortcuts, action, only });
@@ -56,6 +60,8 @@ export const MAP_COLUMNS: MapGroup[][] = [
         { keys: [app('goPulls')] },
         { keys: [app('goDrafts')] },
         { keys: [app('goSettings')] },
+        { label: 'Next or previous Inbox', keys: [app('nextInbox'), app('previousInbox')], when: severalInboxes },
+        { keys: [app('numberedInbox', 0), app('numberedInbox', 8)], also: [app('numberedInbox')], range: true, when: severalInboxes },
         { keys: [app('toggleSidebar')] },
       ],
     },
@@ -119,7 +125,7 @@ export const present = (ref: Ref) => ref.scope.shortcuts[ref.action] !== undefin
 
 /** The map's rows as they are drawn now: a row whose actions are all absent (an extra that is off) is left out. */
 export function mapColumns(columns: MapGroup[][] = MAP_COLUMNS): MapGroup[][] {
-  return columns.map((groups) => groups.map((group) => ({ ...group, rows: group.rows.filter((row) => row.keys.some(present)) })).filter((group) => group.rows.length > 0));
+  return columns.map((groups) => groups.map((group) => ({ ...group, rows: group.rows.filter((row) => row.keys.some(present) && row.when?.() !== false) })).filter((group) => group.rows.length > 0));
 }
 
 /**

@@ -9,9 +9,10 @@
  * Types only: nothing imports this file at run time.
  */
 import type { InboxDevicePublic } from '../../packages/shared/inbox/devices';
+import type { InboxBoxId, InboxColour, InboxDef } from '../../packages/shared/inbox/inbox-set';
 import type { InboxAnnotationRecord, InboxAttachmentState } from '../../packages/core/inbox-attachments';
 import type { InboxRowSnooze } from '../../packages/core/inbox-snooze';
-import type { InboxComposeProject, InboxDraft, InboxListRow, InboxMessageWire, InboxProject, InboxQuestion, InboxRecordKind, InboxReplyDraft, InboxUpload } from '../../packages/core/inbox-types';
+import type { InboxReaction, InboxComposeProject, InboxDraft, InboxListRow, InboxMessageWire, InboxProject, InboxQuestion, InboxRecordKind, InboxReplyDraft, InboxUpload } from '../../packages/core/inbox-types';
 import type { QuestionAnswer } from '../../packages/core/question-block';
 import type { inboxPickBody } from '../../packages/core/inbox-answers';
 
@@ -209,6 +210,25 @@ export interface DoorPriorityBefore {
   off_at: string | null;
 }
 
+/** `POST threads/:id/tags`: one of `tag` (a tag's id in the list's `tags`) or `name` (made when no tag has it and `on`). */
+export interface DoorThreadTagsBody {
+  idempotency_key: string;
+  tag?: string;
+  name?: string;
+  on: boolean;
+}
+
+/** The thread's tags after, by the ids of the list's `tags`. */
+export interface DoorThreadTagsAnswer {
+  tags: string[];
+}
+
+/** `GET reactions`: the person's saved reaction emoji in order, and how many times they were saved (packages/server/inbox.ts `reactionsWire`). */
+export interface DoorReactionsAnswer {
+  reactions: InboxReaction[];
+  reactions_rev: number;
+}
+
 export interface DoorPriorityAnswer {
   before: DoorPriorityBefore;
 }
@@ -367,4 +387,83 @@ export interface DoorTakeBackAnswer {
 /** `POST uploads?name=&idempotency_key=` (the file's own bytes) answers the pending upload a Send names. */
 export interface DoorUploadAnswer {
   upload: InboxUpload;
+}
+
+/** One thread, card or routine of a move. `after`: its row's `moved` as the phone last read it, null for none. */
+export interface DoorMoveItem {
+  id: string;
+  after: string | null;
+}
+
+/** `POST threads/inbox` (packages/server/inbox-move.ts): `items` and `inbox`, or `undo`. `move`: a new id the phone makes, 8 to 100 of `\w` and `-`. */
+export interface DoorMoveBody {
+  idempotency_key: string;
+  move: string;
+  items?: DoorMoveItem[];
+  inbox?: InboxBoxId;
+  /** The `move` of the move to take back. */
+  undo?: string;
+}
+
+/** `POST threads/inbox` answers. An item that was in that Inbox already may be in neither list. */
+export interface DoorMoveAnswer {
+  serverSession: string;
+  move: string;
+  moved: { id: string; from: InboxBoxId }[];
+  /** `why`: `moved_again` or `not_here` (deleted) today. */
+  skipped: { id: string; why: string }[];
+  /** The moved threads' rows; may be left out. */
+  threads?: InboxListRow[];
+}
+
+/** A linked computer as a phone reads it (7.70): in `machines` of a list asked with `machines=1`, and beside a write that waits. */
+export interface DoorLinkedMachine {
+  id: string;
+  name: string;
+  /** The computer the phone asked. */
+  self: boolean;
+  state: 'online' | 'connecting' | 'offline' | 'needs_update' | 'revoked';
+  /** When it entered that state. */
+  since: string;
+  version: string | null;
+  /** Writes that wait for it. */
+  waiting: number;
+  snoozes: boolean;
+  /** What it takes for its own threads; empty for an older Inbox. */
+  marks: string[];
+  launch: boolean | null;
+  message_deletions: boolean;
+}
+
+/** `202` to any write on a linked computer's thread while that computer is away (7.70). The same key again answers how it ended. */
+export interface DoorWaitingAnswer {
+  outbox: { key: string; machine: string; state: string; queued_at: string };
+  machine: DoorLinkedMachine | null;
+}
+
+/** `POST inboxes` (packages/server/inbox-inboxes.ts): make one. */
+export interface DoorInboxMakeBody {
+  idempotency_key: string;
+  name: string;
+  colour: InboxColour;
+}
+
+/** `POST inboxes/:id`: at least one of the three. `deleted`: true deletes it, false brings it back with its threads. */
+export interface DoorInboxChangeBody {
+  idempotency_key: string;
+  name?: string;
+  colour?: InboxColour;
+  deleted?: boolean;
+}
+
+/** `POST inboxes/order`: one it does not name keeps its place after them. */
+export interface DoorInboxOrderBody {
+  idempotency_key: string;
+  order: InboxBoxId[];
+}
+
+/** The three `inboxes` writes answer the whole list, as `GET threads` has it. `id`: the one just made. */
+export interface DoorInboxesAnswer {
+  id?: InboxBoxId;
+  inboxes: InboxDef[];
 }

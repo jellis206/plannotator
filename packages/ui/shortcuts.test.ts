@@ -560,3 +560,12 @@ describe('shortcuts', () => {
     }
   });
 });
+
+it('` is the key above Tab by its place, with Shift and on other layouts, never an input method\'s own key there', () => {
+  const press = (key: string, code: string, shiftKey = false) => ({ key, code, shiftKey, metaKey: false, ctrlKey: false, altKey: false });
+  expect(matchesShortcutBinding(press('`', 'Backquote'), '`')).toBe(true);
+  expect(matchesShortcutBinding(press('~', 'Backquote', true), 'Shift+`')).toBe(true);
+  expect(matchesShortcutBinding(press('~', 'Backquote', true), '`')).toBe(false);
+  expect(matchesShortcutBinding(press('Dead', 'Backquote'), '`')).toBe(true);
+  expect(matchesShortcutBinding(press('ZenkakuHankaku', 'Backquote'), '`')).toBe(false);
+});

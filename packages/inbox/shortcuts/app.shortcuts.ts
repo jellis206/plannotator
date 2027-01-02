@@ -7,7 +7,7 @@ import { INBOX_SHORTCUT_EXTRAS, type InboxShortcutExtras } from './extras';
  * `?` is matched by its character (`event.key`), so it is Shift+/ on a US
  * keyboard and Shift+, on a French one.
  */
-export type InboxAppAction = 'openMap' | 'goInbox' | 'goBoard' | 'goPulls' | 'goDrafts' | 'goSettings' | 'compose' | 'refresh' | 'toggleSidebar' | 'leavePage';
+export type InboxAppAction = 'openMap' | 'goInbox' | 'goBoard' | 'goPulls' | 'goDrafts' | 'goSettings' | 'nextInbox' | 'previousInbox' | 'numberedInbox' | 'compose' | 'refresh' | 'toggleSidebar' | 'leavePage';
 
 export function buildInboxAppShortcuts(extras: InboxShortcutExtras = INBOX_SHORTCUT_EXTRAS) {
   const goTo: Partial<Record<InboxAppAction, ShortcutDefinition>> = extras.goTo
@@ -18,6 +18,7 @@ export function buildInboxAppShortcuts(extras: InboxShortcutExtras = INBOX_SHORT
         goPulls: { description: 'Go to Reviews (pull requests)', bindings: ['G P'], section: 'Everywhere', hint: 'When Code review is on.', preventDefault: true, displayOrder: 3.1 },
         goDrafts: { description: 'Go to Drafts', bindings: ['G D'], section: 'Everywhere', hint: 'When you have drafts.', preventDefault: true, displayOrder: 3.2 },
         goSettings: { description: 'Go to Settings', bindings: ['G S'], section: 'Everywhere', preventDefault: true, displayOrder: 4 },
+        numberedInbox: { description: 'Go to an Inbox by its number', bindings: ['G 1', 'G 2', 'G 3', 'G 4', 'G 5', 'G 6', 'G 7', 'G 8', 'G 9'], section: 'Everywhere', hint: 'In the order of the Inbox menu, when you have several.', preventDefault: true, displayOrder: 4.2 },
       }
     : {};
   return defineShortcutScope({
@@ -34,6 +35,8 @@ export function buildInboxAppShortcuts(extras: InboxShortcutExtras = INBOX_SHORT
         displayOrder: 1,
       },
       ...goTo,
+      nextInbox: { description: 'Next Inbox', bindings: ['`'], section: 'Everywhere', hint: 'When you have several.', preventDefault: true, displayOrder: 4.1 },
+      previousInbox: { description: 'Previous Inbox', bindings: ['Shift+`'], section: 'Everywhere', hint: 'When you have several.', preventDefault: true, displayOrder: 4.15 },
       compose: {
         // App.tsx: the sidebar pencil's path (approval "inbox-keyboard-keys-2026-11-07", item 4; Gmail's and Linear's C).
         description: 'New thread',

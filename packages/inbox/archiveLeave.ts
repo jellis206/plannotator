@@ -15,12 +15,36 @@
  * the row back for a moment.
  */
 import type { Dispatch, SetStateAction } from 'react';
-import type { InboxListSection } from '@plannotator/core/inbox-types';
-import { adoptKeepingOpen, drawnSection, withoutRows } from './held';
+import { inboxRowInDone, inboxRowMovedToDone, inboxRowOutOfDone, type InboxListSection } from '@plannotator/core/inbox-types';
+import { adoptKeepingOpen, drawnSection, settleRow, withoutRows } from './held';
+import { shownRowOf } from './rowActions';
 
 /** The list on screen without the rows still leaving. */
 export function keepLeft(sections: InboxListSection[] | null, leaving: ReadonlySet<string>): InboxListSection[] | null {
   return sections && leaving.size > 0 ? withoutRows(sections, leaving) : sections;
+}
+
+/** A Done or Not done still being written: the row's `last_at` as it was pressed, and when. */
+export interface RowMove {
+  done: boolean;
+  at: string;
+  last_at: string;
+}
+
+/**
+ * The rows a Done or Not done still being written moved (doneWrites.ts) stay moved: a list read sent before that write
+ * has them where they were. Each list's own row is what moves, and one with a newer message than the pressed one is no longer done.
+ */
+export function keepMoved(sections: InboxListSection[] | null, moved: ReadonlyMap<string, RowMove>): InboxListSection[] | null {
+  if (!sections) return sections;
+  let kept = sections;
+  for (const [id, { done, at, last_at }] of moved) {
+    const drawn = shownRowOf(kept, id);
+    if (!drawn || (done && drawn.last_at > last_at)) continue;
+    const next = done ? inboxRowMovedToDone(drawn, at) : inboxRowOutOfDone(drawn);
+    if (inboxRowInDone(drawn) !== inboxRowInDone(next)) kept = settleRow(kept, next);
+  }
+  return kept;
 }
 
 /**
@@ -60,6 +84,8 @@ export interface ArchiveLeaveHost {
   armSlide: () => void;
   /** The rows still leaving (App.tsx keeps them out of every list it sets). */
   leaving: Set<string>;
+  /** The rows a Done or Not done moved, until the list read after its write (`keepMoved`). */
+  moved: Map<string, RowMove>;
   routeRef: { readonly current: { thread?: string | null } };
   /** The open thread closes, as its own ✕ (or a phone's ‹) closes it. */
   closeThread: () => void;
@@ -69,7 +95,7 @@ export interface ArchiveLeaveHost {
 
 export type ArchiveLeave = ReturnType<typeof archiveLeave>;
 
-export function archiveLeave({ shownRef, setShown, armSlide, leaving, routeRef, closeThread, panesBeside }: ArchiveLeaveHost) {
+export function archiveLeave({ shownRef, setShown, armSlide, leaving, moved, routeRef, closeThread, panesBeside }: ArchiveLeaveHost) {
   /** The rows leave now; the list as drawn before, for Undo and a refused write (null: nothing on screen). */
   const leave = (threadIds: readonly string[]): InboxListSection[] | null => {
     const drawn = shownRef.current;
@@ -95,5 +121,5 @@ export function archiveLeave({ shownRef, setShown, armSlide, leaving, routeRef, 
     const open = routeRef.current.thread;
     if (open && threadIds.includes(open) && !panesBeside()) closeThread();
   };
-  return { leave, done, back, closeOpen };
+  return { leave, done, back, closeOpen, moved };
 }

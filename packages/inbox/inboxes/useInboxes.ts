@@ -95,11 +95,11 @@ export function saidDeleted(inbox: InboxDef): void {
   say({ icon: 'check', lead: 'Deleted', name: inbox.name, onUndo }, 6000);
 }
 
-/** The person picked it: its list, whatever page was open. */
-export function goInbox(id: InboxDef['id']): void {
+/** The person picked it: its list, whatever page was open. `place`: where lost focus goes before the Inbox's name. */
+export function goInbox(id: InboxDef['id'], place?: Parameters<typeof keepFocus>[0]): void {
   showInbox(id);
   writeRoute({ page: 'inbox', project: null, thread: null });
-  keepFocus();
+  keepFocus(place);
 }
 
 /** What waits in each Inbox, read only while the card is open. */
