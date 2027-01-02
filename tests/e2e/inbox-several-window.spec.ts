@@ -1,6 +1,6 @@
 /**
  * Several Inboxes in the window. What can regress: on a phone, a delete whose Undo is under the sheet, or a sheet that
- * stays up and asks for a new Inbox; focus on the page itself once what had it is gone.
+ * stays up and asks for a new Inbox; focus on the page itself once what had it is gone; the keys that switch Inboxes acting while the person types, or with one Inbox.
  */
 import { expect, test, type Page } from './inbox-test';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -86,4 +86,48 @@ test('by keyboard, focus is never left on the page: editing, a delete, its Undo,
 
   await pressOn(page.locator('.ib-tell').getByRole('button', { name: /^Undo/ }));
   await expect(name).toBeFocused();
+});
+
+test('the key above Tab steps through the Inboxes and back, G then a number goes to one; never while typing, nor with one Inbox', async ({ page }) => {
+  await page.setViewportSize({ width: 1500, height: 900 });
+  await page.goto(here.url);
+  const name = page.locator('.ib-ibx-head');
+  const row = page.locator('.ib-main [data-thread-id]').filter({ hasText: 'Rollback order' });
+  const open = page.locator('section.ib-pane h2.ib-subject');
+  await row.click();
+  await expect(open).toBeVisible();
+  await page.keyboard.press('Backquote');
+  await page.keyboard.press('Shift+Slash');
+  const map = page.locator('[data-dialog="shortcut-map"]');
+  await expect(map).toBeVisible();
+  await expect(map).not.toContainText('Inbox by its number');
+  await page.keyboard.press('Escape');
+  await expect(open).toBeVisible();
+
+  for (const [one, colour] of [['Home', 'green'], ['Garden', 'blue']]) await press(here, '/api/inbox/inboxes', { name: one, colour });
+  await page.reload();
+  await expect(name).toHaveText('Inbox');
+  const order = (await inboxes()).map((one) => one.name);
+  const step = async (keys: string[], to: number) => {
+    for (const key of keys) await page.keyboard.press(key);
+    await expect(name).toHaveText(order[to]!);
+    await expect(open).toHaveCount(0);
+    await expect.poll(() => page.evaluate(() => document.activeElement === document.body)).toBe(false);
+  };
+  await step(['Backquote'], 1);
+  await step(['Backquote'], 2);
+  await step(['Backquote'], 0);
+  await expect(row).toBeFocused();
+  await step(['Shift+Backquote'], 2);
+  await step(['g', '2'], 1);
+  await step(['g', '9'], 1);
+  await step(['g', '1'], 0);
+
+  await row.click();
+  await page.keyboard.press('r');
+  const box = page.locator('.ib-rbox textarea').first();
+  await expect(box).toBeFocused();
+  await page.keyboard.type('g2 `~');
+  await expect(box).toHaveValue('g2 `~');
+  await expect(name).toHaveText(order[0]!);
 });

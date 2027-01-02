@@ -67,6 +67,11 @@ test('from each window, the other computer’s thread moves and Undo brings it b
     await toast(page).getByRole('button', { name: /^Undo/ }).click();
     await expect(row(page, subject).first()).toBeVisible();
     await expect.poll(async () => (await rowOf(there, subject))?.inbox).not.toBe(home);
+    for (const [key, name, rows] of [['Backquote', 'Home', 0], ['Backquote', 'Inbox', 1]] as const) {
+      await page.keyboard.press(key);
+      await expect(page.locator('.ib-ibx-title, .ib-ibx-head').first()).toContainText(name);
+      await expect(page.locator('.ib-main').locator(row(page, subject))).toHaveCount(rows);
+    }
     await page.context().close();
   }
 });
