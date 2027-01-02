@@ -124,6 +124,7 @@ test('the key above Tab steps through the Inboxes and back, G then a number goes
   await step(['g', '1'], 0);
 
   await row.click();
+  await expect(open).toBeVisible();
   await page.keyboard.press('r');
   const box = page.locator('.ib-rbox textarea').first();
   await expect(box).toBeFocused();
