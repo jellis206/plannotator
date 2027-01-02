@@ -16,7 +16,7 @@ import { removeStubbedHtml, stubHookDistHtml } from "../../../tests/helpers/hook
 import { NO_BROWSER } from "../../../tests/helpers/no-browser";
 import { FEEDBACK_PROMPT_TEXT_LINE, feedbackPrompt } from "../../../packages/inbox/feedbackPrompt";
 import { FEEDBACK_COMMAND_USAGE, formatTopLevelHelp } from "./cli";
-import { FEEDBACK_HEREDOC_END, FEEDBACK_TIMEOUT_MS, FEEDBACK_UNAVAILABLE, PRODUCT_FEEDBACK_URL } from "@plannotator/core/product-feedback";
+import { FEEDBACK_HEREDOC_END, FEEDBACK_TIMEOUT_MS, FEEDBACK_UNAVAILABLE } from "@plannotator/core/product-feedback";
 import { parseFeedbackCommand, runFeedbackCommand } from "./feedback-command";
 
 const entry = resolve(import.meta.dir, "index.ts");
@@ -133,7 +133,7 @@ describe("plannotator feedback (processes)", () => {
       { name: "skill", script: asCli(skill).replace("<the message, exactly as the person approved it>", HOSTILE), json: false },
       {
         name: "readme",
-        script: readme.replace(PRODUCT_FEEDBACK_URL, fakeUrl).replace("<the person's words, JSON-escaped>", JSON.stringify(HOSTILE).slice(1, -1)),
+        script: readme.replace(/https?:\/\/\S+/g, fakeUrl).replace("<the person's words, JSON-escaped>", JSON.stringify(HOSTILE).slice(1, -1)),
         json: true,
       },
     ];
@@ -144,6 +144,8 @@ describe("plannotator feedback (processes)", () => {
     const templates = shippedTemplates(endpoint.url);
     // Every template was found and filled (none silently empty).
     for (const t of templates) {
+      // Any other address here would be the real Worker (four sample texts reached it on 2026-12-30).
+      expect(t.script.replaceAll(endpoint.url, ""), t.name).not.toMatch(/https?:\/\//);
       expect(t.script, t.name).toContain(t.json ? JSON.stringify(HOSTILE).slice(1, -1) : HOSTILE);
       expect(t.script, t.name).toContain(`<<'${FEEDBACK_HEREDOC_END}'`);
     }
