@@ -8,7 +8,11 @@ export function switchInboxKeys(allowed: (event: KeyboardEvent) => boolean) {
   const when = (event: KeyboardEvent) => shownInbox() !== null && allowed(event);
   const go = (index: number) => {
     const inbox = inboxesNow()?.list[index];
-    if (inbox) goInbox(inbox.id, () => [{ row: null }]);
+    if (!inbox) return;
+    // An empty Inbox left focus on its name, which stays: let go of it, so the next list's first row can have it.
+    const at = document.activeElement;
+    if (at instanceof HTMLElement && at.matches('.ib-ibx-head, .ib-ibx-title')) at.blur();
+    goInbox(inbox.id, () => [{ row: null }]);
   };
   const step = (by: 1 | -1) => () => {
     const { list, current } = inboxesNow()!;
