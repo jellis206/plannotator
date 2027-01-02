@@ -21,11 +21,12 @@ const COMBOS: InboxShortcutExtras[] = [false, true].flatMap((slashSearch) =>
  * "inbox-keyboard-keys-2026-11-07" (H for Snooze, as that approval's fallback: B is G B's second key). Shift+R
  * (Refresh): approval "inbox-refresh-key".
  * The second C is an open film's comment mode (handbook decision 0046; the owner: "Yes, C in the Inbox too").
+ * ` and Shift+`, and G then 1–9, switch Inboxes (the owner, 2027-01-02: "Both").
  * 1–9 pick a choice in decision mode only (the owner, 2026-12-18: "Keyboard shortcuts need to work in decision mode").
  */
 function approvedBare(extras: InboxShortcutExtras): string[] {
-  const core = ['E', 'Shift+E', 'Z', 'R', 'Shift+R', 'J', 'K', 'Shift+J', 'Shift+K', 'N', 'O', 'Shift+O', 'Q', 'F', 'H', 'C', 'C', '?', '[', ']', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
-  return [...core, ...(extras.slashSearch ? ['/'] : []), ...(extras.goTo ? ['G I', 'G B', 'G P', 'G D', 'G S'] : [])].sort();
+  const core = ['E', 'Shift+E', 'Z', 'R', 'Shift+R', 'J', 'K', 'Shift+J', 'Shift+K', 'N', 'O', 'Shift+O', 'Q', 'F', 'H', 'C', 'C', '?', '[', ']', '`', 'Shift+`', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+  return [...core, ...(extras.slashSearch ? ['/'] : []), ...(extras.goTo ? ['G I', 'G B', 'G P', 'G D', 'G S', ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `G ${n}`)] : [])].sort();
 }
 
 function bareBindings(registry: ReturnType<typeof buildInboxShortcutRegistry>): string[] {
@@ -61,9 +62,9 @@ describe('the Inbox surface', () => {
       const firsts = new Set(bare.filter((b) => b.includes(' ')).map((b) => b.split(' ')[0]));
       for (const first of firsts) expect(bare).not.toContain(first);
       // Nor is its second key: G, a pause past the sequence's window, then B would act on its own (a snooze for a
-      // trip to the Board). This is why Snooze is H, not Gmail's B.
+      // trip to the Board). This is why Snooze is H, not Gmail's B. 1–9 act only in decision mode's dialog, where G does nothing.
       const seconds = new Set(bare.filter((b) => b.includes(' ')).map((b) => b.split(' ')[1]));
-      for (const second of seconds) expect(bare).not.toContain(second);
+      for (const second of seconds) if (!/^[1-9]$/.test(second!)) expect(bare).not.toContain(second);
     }
   });
 

@@ -330,7 +330,7 @@ import { closeByPerson, closeInPlace, closeLayer, closeTo, covering, listCovered
 export { THREAD_READ_RETRY_MS, THREAD_READ_TIMEOUT_MS } from './app/constants';
 // The document UI's settings for the window, before the first render.
 import './configureUI';
-import { InboxEmpty } from './inboxes/InboxHead'; import { useRowsHere, useShownInbox } from './inboxes/useInboxes';
+import { InboxEmpty } from './inboxes/InboxHead'; import { switchInboxKeys } from './inboxes/switchKeys'; import { useRowsHere, useShownInbox } from './inboxes/useInboxes';
 
 function Inbox() {
   const [route, setRoute] = useState<Route>(() => {
@@ -3211,7 +3211,7 @@ function Inbox() {
         compose: () => openCompose({}),
       }),
       // Shift+R (approval "inbox-refresh-key"): what the page's own refresh does (keyboard/appKeys.ts has its gate).
-      ...refreshKey(() => ({ page: routeRef.current.page, run: refreshRef.current })),
+      ...refreshKey(() => ({ page: routeRef.current.page, run: refreshRef.current })), ...switchInboxKeys(appKeyAllowed),
     },
   });
 

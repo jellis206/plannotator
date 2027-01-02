@@ -92,6 +92,7 @@ const NAMED_TOKENS = new Set([
   '.',
   '/',
   '[',
+  '`',
   ']',
   '{',
   '}',
@@ -423,6 +424,12 @@ function matchesKeyToken(event: ShortcutKeyEvent, token: string, options?: Short
 
   if (token === '-') {
     return event.code === 'Minus' || event.key === '-' || event.key === '_';
+  }
+
+  // The key above Tab wherever it is, by its place: `~` with Shift, ^ or ² on other layouts. Japanese keyboards have
+  // the input method's own key there, whose name is longer than a character.
+  if (token === '`') {
+    return event.key === '`' || (event.code === 'Backquote' && (event.key.length === 1 || event.key === 'Dead'));
   }
 
   if (token === 'A-Z') {

@@ -2,6 +2,8 @@
 
 On for everyone; config.json `inboxMultipleInboxes: false` turns it off. With one Inbox nothing here is written but its name and colour once the person changes them, and every read answers as before. With the switch off no answer names an Inbox (`store.inboxes.said()`), and where things are is kept all the same.
 
+With several, `` ` `` goes to the next Inbox and Shift+`` ` `` to the one before (the key above Tab, by its place on the keyboard), and `G` then `1`–`9` to one by its place in the menu (`packages/inbox/inboxes/switchKeys.ts`; the owner, 2027-01-02).
+
 A computer has one store. Which Inbox a thread or an agent is in is kept beside it, in the Inbox's data folder, never in the event log:
 
 | File | Holds | Code (`packages/shared/inbox/`) |
